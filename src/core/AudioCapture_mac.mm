@@ -212,7 +212,8 @@ public:
         AURenderCallbackStruct cb = {};
         cb.inputProc = audioCaptureInputCallback;
         cb.inputProcRefCon = this;
-        err = AudioUnitSetProperty(m_audioUnit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &cb, sizeof(cb));
+        // Element 1 = input element; required for input callback to be invoked (see e.g. SO 51202644)
+        err = AudioUnitSetProperty(m_audioUnit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 1, &cb, sizeof(cb));
         if (err != noErr) { cleanupUnit(); return false; }
 
         m_ringBuffer.resize(kRingCapacity);
@@ -386,6 +387,28 @@ void AudioCapture::stop() {
         m_captureTimer = nullptr;
     }
     m_impl->stop();
+}
+
+void AudioCapture::pushAudioData(const QByteArray& data, int sampleCount) {
+    if (data.isEmpty()) return;
+    
+    QByteArray processedData = data;
+    int16_t* samples = reinterpret_cast<int16_t*>(processedData.data());
+    
+    processFilters(samples, sampleCount);
+    
+    float peak = 0.0f;
+    int totalSamples = sampleCount * m_channels;
+    float volMultiplier = m_muted ? 0.0f : (m_volume / 100.0f);
+    
+    for (int i = 0; i < totalSamples; ++i) {
+        float val = std::abs(samples[i]) / 32768.0f;
+        if (val > peak) peak = val;
+        samples[i] = static_cast<int16_t>(samples[i] * volMultiplier);
+    }
+    
+    emit levelReady(peak);
+    emit audioReady(processedData, sampleCount);
 }
 
 } // namespace Core

@@ -37,13 +37,16 @@ void AudioChannelStrip::setupUI() {
     m_levelMeter->setRange(0, 100);
     m_levelMeter->setValue(0);
     m_levelMeter->setTextVisible(false);
-    m_levelMeter->setMinimumHeight(100);
-    m_levelMeter->setMaximumWidth(30);
+    m_levelMeter->setMinimumHeight(150); // Taller meter
+    m_levelMeter->setFixedWidth(12);    // Slimmer, more professional
     m_levelMeter->setStyleSheet(
-        "QProgressBar { border: 1px solid #414868; border-radius: 4px; background: #24283b; } "
+        "QProgressBar { border: 1px solid #24283b; border-radius: 2px; background: #1a1b26; padding: 1px; } "
         "QProgressBar::chunk { "
         "  background: qlineargradient(x1:0, y1:1, x2:0, y2:0, "
-        "    stop:0 #9ece6a, stop:0.6 #e0af68, stop:1 #f7768e); border-radius: 3px; }"
+        "    stop:0 #73daca, stop:0.6 #73daca, " // Green (increased range)
+        "    stop:0.65 #e0af68, stop:0.85 #e0af68, " // Orange
+        "    stop:0.9 #f7768e, stop:1 #ff0000); " // Red/Crimson
+        "  border-radius: 1px; }"
     );
     
     QHBoxLayout* meterLayout = new QHBoxLayout();
@@ -97,10 +100,11 @@ void AudioChannelStrip::setupUI() {
     connect(m_muteButton, &QPushButton::toggled, this, &AudioChannelStrip::setMuted);
     controlsLayout->addWidget(m_muteButton);
 
-    m_filterButton = new QPushButton("F");
-    m_filterButton->setFixedSize(24, 24);
+    m_filterButton = new QPushButton("Filters");
+    m_filterButton->setMinimumWidth(50);
+    m_filterButton->setFixedHeight(24);
     m_filterButton->setToolTip("Audio Filters & Properties");
-    m_filterButton->setStyleSheet("background: #414868; border: none; border-radius: 4px; color: white; font-weight: bold;");
+    m_filterButton->setStyleSheet("background: #565f89; border: none; border-radius: 4px; color: white; font-weight: bold; font-size: 10px;");
     connect(m_filterButton, &QPushButton::clicked, this, &AudioChannelStrip::filterButtonClicked);
     controlsLayout->addWidget(m_filterButton);
 
@@ -123,9 +127,24 @@ void AudioChannelStrip::setMuted(bool muted) {
 }
 
 void AudioChannelStrip::setLevel(float level) {
-    // Update level meter (0.0-1.0 to 0-100)
-    int meterValue = static_cast<int>(level * 100);
-    m_levelMeter->setValue(meterValue);
+    // 1. Logarithmic mapping (dB)
+    // Range: -50dB (0.003) to 0dB (1.0)
+    float db = (level > 0.00316f) ? 20.0f * std::log10(level) : -50.0f;
+    
+    // Normalize -50dB..0dB to 0..100
+    float targetLevel = std::max(0.0f, (db + 50.0f) * (100.0f / 50.0f));
+    
+    // 2. Decay logic (Attack is immediate, Decay is smooth)
+    if (targetLevel > m_currentLevel) {
+        m_currentLevel = targetLevel; // Immediate attack
+    } else {
+        // Slightly slower decay for better visibility
+        m_currentLevel = m_currentLevel * 0.92f + targetLevel * 0.08f; 
+    }
+    
+    if (m_currentLevel < 1.0f) m_currentLevel = 0.0f;
+    
+    m_levelMeter->setValue(static_cast<int>(m_currentLevel));
 }
 
 void AudioChannelStrip::updateMuteButton() {

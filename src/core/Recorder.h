@@ -47,7 +47,7 @@ public:
         
         int audioSampleRate = 48000;
         int audioChannels = 2;
-        int audioBitrate = 192000;   // 192 kbps
+        int audioBitrate = 256000;   // 256 kbps broadcast default
         QString audioInputDeviceId;  // Microphone device ID; empty means "default"
     };
 

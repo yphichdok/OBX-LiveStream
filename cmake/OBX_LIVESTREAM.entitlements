@@ -7,7 +7,7 @@
     <false/>
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
     <false/>
-    <key>com.apple.security.cs.allow-dyenv-environment-variables</key>
+    <key>com.apple.security.cs.allow-dyld-environment-variables</key>
     <false/>
     <!-- Required if you link to unsigned third-party libs (e.g. Homebrew FFmpeg); remove for App Store -->
     <key>com.apple.security.cs.disable-library-validation</key>

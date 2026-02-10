@@ -46,7 +46,45 @@ void SourcePropertiesDialog::setupUI() {
     sourceLayout->addWidget(createSourceSpecificGroup());
     sourceLayout->addStretch();
     tabWidget->addTab(sourceTab, "Source Settings");
-    
+
+    // Filters tab (only for video/screen sources)
+    if (m_source->type() == Core::SourceType::VideoCapture || 
+        m_source->type() == Core::SourceType::ScreenCapture) {
+        QWidget* filterTab = new QWidget();
+        QVBoxLayout* filterLayout = new QVBoxLayout(filterTab);
+        filterLayout->addWidget(createFiltersGroup());
+        
+        // Add specialized effects group
+        QGroupBox* specializedGroup = new QGroupBox("Specialized Filters");
+        QFormLayout* specializedLayout = new QFormLayout();
+        
+        auto createSpecSlider = [this, specializedLayout](const QString& label, QSlider** slider, QLabel** valLabel, int min, int max) {
+            *slider = new QSlider(Qt::Horizontal);
+            (*slider)->setRange(min, max);
+            *valLabel = new QLabel("0");
+            (*valLabel)->setMinimumWidth(30);
+            QHBoxLayout* hl = new QHBoxLayout();
+            hl->addWidget(*slider);
+            hl->addWidget(*valLabel);
+            specializedLayout->addRow(label, hl);
+            connect(*slider, &QSlider::valueChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
+        };
+        
+        createSpecSlider("Warm Cute Pink:", &m_pinkSlider, &m_pinkValLabel, 0, 100);
+        createSpecSlider("Cinematic:", &m_cineSlider, &m_cineValLabel, 0, 100);
+        
+        m_monoCheckbox = new QCheckBox("Mono Color (Grayscale)");
+        specializedLayout->addRow("", m_monoCheckbox);
+        connect(m_monoCheckbox, &QCheckBox::stateChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
+        
+        createSpecSlider("Grind (Grain):", &m_grindSlider, &m_grindValLabel, 0, 100);
+        
+        specializedGroup->setLayout(specializedLayout);
+        filterLayout->addWidget(specializedGroup);
+        
+        filterLayout->addStretch();
+        tabWidget->addTab(filterTab, "Filters");
+    }
     mainLayout->addWidget(tabWidget);
     
     // Buttons
@@ -517,6 +555,107 @@ QGroupBox* SourcePropertiesDialog::createSourceSpecificGroup() {
     return group;
 }
 
+QGroupBox* SourcePropertiesDialog::createFiltersGroup() {
+    QGroupBox* group = new QGroupBox("Video Enhancement Filters");
+    QVBoxLayout* mainLayout = new QVBoxLayout(group);
+
+    // Beauty / Skin Smoothing
+    QGroupBox* beautyGroup = new QGroupBox("Beauty");
+    QFormLayout* beautyLayout = new QFormLayout();
+    m_skinSmoothSlider = new QSlider(Qt::Horizontal);
+    m_skinSmoothSlider->setRange(0, 100);
+    m_skinSmoothValLabel = new QLabel("0");
+    m_skinSmoothValLabel->setMinimumWidth(30);
+    QHBoxLayout* skinLayout = new QHBoxLayout();
+    skinLayout->addWidget(m_skinSmoothSlider);
+    skinLayout->addWidget(m_skinSmoothValLabel);
+    beautyLayout->addRow("Skin Smoothing:", skinLayout);
+    beautyGroup->setLayout(beautyLayout);
+    mainLayout->addWidget(beautyGroup);
+
+    // Color Grading
+    QGroupBox* colorGroup = new QGroupBox("Color Grading");
+    QFormLayout* colorLayout = new QFormLayout();
+    
+    auto createSliderRow = [this, colorLayout](const QString& label, QSlider** slider, QLabel** valLabel, int min, int max) {
+        *slider = new QSlider(Qt::Horizontal);
+        (*slider)->setRange(min, max);
+        *valLabel = new QLabel("0");
+        (*valLabel)->setMinimumWidth(30);
+        QHBoxLayout* hl = new QHBoxLayout();
+        hl->addWidget(*slider);
+        hl->addWidget(*valLabel);
+        colorLayout->addRow(label, hl);
+        connect(*slider, &QSlider::valueChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
+    };
+
+    createSliderRow("Brightness:", &m_brightnessSlider, &m_brightnessValLabel, -100, 100);
+    createSliderRow("Contrast:", &m_contrastSlider, &m_contrastValLabel, -100, 100);
+    createSliderRow("Saturation:", &m_saturationSlider, &m_saturationValLabel, -100, 100);
+    colorGroup->setLayout(colorLayout);
+    mainLayout->addWidget(colorGroup);
+
+    // Lighting
+    QGroupBox* lightGroup = new QGroupBox("Lighting");
+    QFormLayout* lightLayout = new QFormLayout();
+    createSliderRow("Exposure:", &m_exposureSlider, &m_exposureValLabel, -100, 100);
+    
+    m_gammaSlider = new QSlider(Qt::Horizontal);
+    m_gammaSlider->setRange(50, 150);
+    m_gammaValLabel = new QLabel("100");
+    m_gammaValLabel->setMinimumWidth(30);
+    QHBoxLayout* gammaLayout = new QHBoxLayout();
+    gammaLayout->addWidget(m_gammaSlider);
+    gammaLayout->addWidget(m_gammaValLabel);
+    lightLayout->addRow("Gamma:", gammaLayout);
+    lightGroup->setLayout(lightLayout);
+    mainLayout->addWidget(lightGroup);
+
+    connect(m_skinSmoothSlider, &QSlider::valueChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
+    connect(m_gammaSlider, &QSlider::valueChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
+
+    // Reset button
+    QPushButton* resetBtn = new QPushButton("Restore Filter Defaults");
+    connect(resetBtn, &QPushButton::clicked, this, [this]() {
+        m_skinSmoothSlider->setValue(0);
+        m_brightnessSlider->setValue(0);
+        m_contrastSlider->setValue(0);
+        m_saturationSlider->setValue(0);
+        m_exposureSlider->setValue(0);
+        m_gammaSlider->setValue(100);
+    });
+    mainLayout->addWidget(resetBtn);
+
+    return group;
+}
+
+void SourcePropertiesDialog::onFilterSliderChanged() {
+    if (m_skinSmoothValLabel) m_skinSmoothValLabel->setText(QString::number(m_skinSmoothSlider->value()));
+    if (m_brightnessValLabel) m_brightnessValLabel->setText(QString::number(m_brightnessSlider->value()));
+    if (m_contrastValLabel) m_contrastValLabel->setText(QString::number(m_contrastSlider->value()));
+    if (m_saturationValLabel) m_saturationValLabel->setText(QString::number(m_saturationSlider->value()));
+    if (m_exposureValLabel) m_exposureValLabel->setText(QString::number(m_exposureSlider->value()));
+    if (m_gammaValLabel) m_gammaValLabel->setText(QString::number(m_gammaSlider->value()));
+    
+    if (m_pinkValLabel) m_pinkValLabel->setText(QString::number(m_pinkSlider->value()));
+    if (m_cineValLabel) m_cineValLabel->setText(QString::number(m_cineSlider->value()));
+    if (m_grindValLabel) m_grindValLabel->setText(QString::number(m_grindSlider->value()));
+
+    if (m_skinSmoothSlider) {
+        emit filtersChanged(m_source->id(), 
+            m_skinSmoothSlider->value(),
+            m_brightnessSlider->value(),
+            m_contrastSlider->value(),
+            m_saturationSlider->value(),
+            m_exposureSlider->value(),
+            m_gammaSlider->value(),
+            m_pinkSlider->value(),
+            m_cineSlider->value(),
+            m_monoCheckbox->isChecked(),
+            m_grindSlider->value());
+    }
+}
+
 void SourcePropertiesDialog::loadValues() {
     // General
     m_nameEdit->setText(m_source->name());
@@ -533,6 +672,24 @@ void SourcePropertiesDialog::loadValues() {
     int opacity = static_cast<int>(m_source->opacity() * 100);
     m_opacitySlider->setValue(opacity);
     m_opacityLabel->setText(QString("%1%").arg(opacity));
+
+    // Filters
+    if (m_skinSmoothSlider) {
+        m_skinSmoothSlider->setValue(m_source->data("skinSmoothing").toInt());
+        m_brightnessSlider->setValue(m_source->data("brightness").toInt());
+        m_contrastSlider->setValue(m_source->data("contrast").toInt());
+        m_saturationSlider->setValue(m_source->data("saturation").toInt());
+        m_exposureSlider->setValue(m_source->data("exposure").toInt());
+        int gamma = m_source->data("gamma").toInt();
+        m_gammaSlider->setValue(gamma == 0 ? 100 : gamma);
+        
+        m_pinkSlider->setValue(m_source->data("warmPink").toInt());
+        m_cineSlider->setValue(m_source->data("cinematic").toInt());
+        m_monoCheckbox->setChecked(m_source->data("monoColor").toBool());
+        m_grindSlider->setValue(m_source->data("grind").toInt());
+        
+        onFilterSliderChanged(); // Update labels
+    }
 }
 
 void SourcePropertiesDialog::applyChanges() {
@@ -554,6 +711,21 @@ void SourcePropertiesDialog::applyChanges() {
     // Apply appearance
     float opacity = m_opacitySlider->value() / 100.0f;
     m_source->setOpacity(opacity);
+
+    // Apply filters
+    if (m_skinSmoothSlider) {
+        m_source->setData("skinSmoothing", m_skinSmoothSlider->value());
+        m_source->setData("brightness", m_brightnessSlider->value());
+        m_source->setData("contrast", m_contrastSlider->value());
+        m_source->setData("saturation", m_saturationSlider->value());
+        m_source->setData("exposure", m_exposureSlider->value());
+        m_source->setData("gamma", m_gammaSlider->value());
+        
+        m_source->setData("warmPink", m_pinkSlider->value());
+        m_source->setData("cinematic", m_cineSlider->value());
+        m_source->setData("monoColor", m_monoCheckbox->isChecked());
+        m_source->setData("grind", m_grindSlider->value());
+    }
     
     emit propertiesChanged(m_source->id());
 }

@@ -1055,7 +1055,7 @@ void LowerThirdPanel::createDefaultItems() {
     
     addItem("Classic", "classic", "YOUR NAME HERE", "Your Title / Position");
     addItem("Minimal", "minimal", "Guest Name", "Role or Tagline");
-    addItem("Banner", "banner", "Guest Speaker", "Keynote • Conference 2025");
+    addItem("Banner", "banner", "Guest Speaker", "Keynote • Conference 2026");
     addItem("Full-width", "full-width", "Live from Studio", "Host & Co-Host");
     addItem("Pill", "pill", "Quick Label", "Tagline");
     

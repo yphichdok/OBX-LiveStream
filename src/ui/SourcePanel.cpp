@@ -641,6 +641,9 @@ void SourcePanel::onShowProperties() {
         refresh();
     });
     
+    connect(&dialog, &SourcePropertiesDialog::filtersChanged,
+            this, &SourcePanel::filtersChanged);
+    
     dialog.exec();
 }
 

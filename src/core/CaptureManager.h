@@ -10,6 +10,7 @@
 #include "VideoCapture.h"
 #include "ScreenCapture.h"
 #include "AudioCapture.h"
+#include "VideoFilters.h"
 
 namespace Core {
 
@@ -61,19 +62,41 @@ public:
      */
     bool isCapturing(const QString& captureId) const;
 
+    /**
+     * @brief Get list of all active capture IDs
+     */
+    QStringList captureIds() const { return m_captures.keys(); }
+
+    // Video Filter controls (applied per capture source)
+    void setSkinSmoothing(const QString& captureId, int intensity);
+    void setColorGrading(const QString& captureId, int brightness, int contrast, int saturation);
+    void setLighting(const QString& captureId, int exposure, int gamma);
+    void setSpecialEffects(const QString& captureId, int pink, int cinematic, bool mono, int grind);
+
 signals:
     void captureStarted(const QString& captureId);
     void captureStopped(const QString& captureId);
     void frameUpdated(const QString& captureId);
+    void audioUpdated(const QString& captureId, const QByteArray& data, int sampleCount);
 
 private:
     struct CaptureInfo {
         enum Type { Video, Screen, Audio };
         Type type;
+        QString sourceId; // deviceId for Video, displayId (as string) for Screen
         std::shared_ptr<VideoCapture> videoCapture;
         std::shared_ptr<ScreenCapture> screenCapture;
         QImage lastFrame;
+        
+        // Video Filters (Shared pointers to allow struct copying in QMap)
+        std::shared_ptr<SkinSmoothFilter> skinFilter;
+        std::shared_ptr<ColorGradingFilter> colorFilter;
+        std::shared_ptr<LightingFilter> lightFilter;
+        std::shared_ptr<SpecialEffectsFilter> specialFilter;
     };
+
+    QString findCaptureIdByDeviceId(const QString& deviceId) const;
+    QString findCaptureIdByDisplayId(int displayId) const;
 
     QMap<QString, CaptureInfo> m_captures;
     int m_nextCaptureId = 0;

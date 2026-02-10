@@ -40,6 +40,7 @@ private:
     QPushButton* m_filterButton = nullptr;
     QString m_name;
     bool m_muted = false;
+    float m_currentLevel = 0.0f; // Track for smooth decay
     
     QLabel* m_nameLabel = nullptr;
     QSlider* m_volumeSlider = nullptr;

@@ -1,4 +1,5 @@
 #include "AudioCapture.h"
+#include "AudioFilters.h"
 #include <QDebug>
 #include <QTimer>
 #include <cmath>
@@ -120,5 +121,37 @@ void AudioCapture::stop() {
     qDebug() << "AudioCapture stopped";
 }
 #endif
+
+void AudioCapture::ensureBroadcastDefaultFilters() {
+    if (!m_filters.empty()) return;
+
+    // Broadcast-quality chain: clean, crisp, no noise. Order: Gain -> Noise Gate -> EQ -> Dynamics -> Pan
+    auto gain = std::make_shared<GainFilter>();
+    gain->setInputGain(0.0f);  // 0 dB
+    addFilter(gain);
+
+    auto noise = std::make_shared<NoiseFilter>();
+    noise->setThreshold(-45.0f);  // -45 dB gate: cuts room noise, keeps voice
+    noise->setHoldTime(120.0f);   // 120 ms hold
+    addFilter(noise);
+
+    auto eq = std::make_shared<EQFilter>();
+    eq->setLowGain(0.0f);
+    eq->setMidGain(0.0f);
+    eq->setHighGain(1.5f);   // Slight high shelf for clarity/crisp
+    addFilter(eq);
+
+    auto dyn = std::make_shared<DynamicsFilter>();
+    dyn->setThreshold(-18.0f);   // -18 dB: gentle compression for consistent level
+    dyn->setRatio(3.0f);         // 3:1
+    dyn->setAttack(5.0f);
+    dyn->setRelease(80.0f);
+    dyn->setLimiterEnabled(true);  // Prevent clipping
+    addFilter(dyn);
+
+    auto pan = std::make_shared<PanFilter>();
+    pan->setPan(0.0f);
+    addFilter(pan);
+}
 
 } // namespace Core

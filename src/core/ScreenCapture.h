@@ -120,6 +120,11 @@ signals:
     void frameReady(const QImage& frame);
 
     /**
+     * @brief Emitted when new audio data is available
+     */
+    void audioReady(const QByteArray& data, int sampleCount);
+
+    /**
      * @brief Emitted on capture error
      */
     void error(const QString& message);

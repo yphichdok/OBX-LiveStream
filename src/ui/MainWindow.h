@@ -63,7 +63,8 @@ private:
     std::shared_ptr<Core::SceneCompositor> m_programCompositor;
     std::shared_ptr<Core::Recorder> m_recorder;
     std::shared_ptr<Core::AutoSwitcher> m_autoSwitcher;
-    std::shared_ptr<Core::AudioCapture> m_audioCapture;
+    std::shared_ptr<Core::AudioCapture> m_micCapture;
+    std::shared_ptr<Core::AudioCapture> m_desktopCapture;
     QList<std::shared_ptr<Core::Scene>> m_scenes;
     std::shared_ptr<Core::Scene> m_previewScene;
     std::shared_ptr<Core::Scene> m_programScene;

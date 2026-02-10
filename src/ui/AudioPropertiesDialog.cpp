@@ -121,15 +121,16 @@ void AudioPropertiesDialog::loadSettings() {
         slider->setValue(valToSlider(val, min, max));
     };
 
+    // Broadcast-quality defaults: clean, crisp, no noise
     setSlider(m_inputGainSlider, s.value("inputGain", 0.0).toDouble(), -30.0, 30.0);
     setSlider(m_panSlider, s.value("pan", 0.0).toDouble(), -1.0, 1.0);
     setSlider(m_eqLowSlider, s.value("eqLow", 0.0).toDouble(), -15.0, 15.0);
     setSlider(m_eqMidSlider, s.value("eqMid", 0.0).toDouble(), -15.0, 15.0);
-    setSlider(m_eqHighSlider, s.value("eqHigh", 0.0).toDouble(), -15.0, 15.0);
-    setSlider(m_compThresholdSlider, s.value("compThreshold", -20.0).toDouble(), -60.0, 0.0);
-    setSlider(m_compRatioSlider, s.value("compRatio", 4.0).toDouble(), 1.0, 20.0);
+    setSlider(m_eqHighSlider, s.value("eqHigh", 1.5).toDouble(), -15.0, 15.0);   // Slight high for clarity
+    setSlider(m_compThresholdSlider, s.value("compThreshold", -18.0).toDouble(), -60.0, 0.0);  // Gentle compression
+    setSlider(m_compRatioSlider, s.value("compRatio", 3.0).toDouble(), 1.0, 20.0);            // 3:1
     m_limiterEnabledCheck->setChecked(s.value("limiterEnabled", true).toBool());
-    setSlider(m_gateThresholdSlider, s.value("gateThreshold", -40.0).toDouble(), -60.0, 0.0);
+    setSlider(m_gateThresholdSlider, s.value("gateThreshold", -45.0).toDouble(), -60.0, 0.0);  // Cut room noise
     
     s.endGroup();
     saveSettings(); 

@@ -14,9 +14,9 @@ if ! command -v cmake &> /dev/null; then
     exit 1
 fi
 
-if ! command -v qmake6 &> /dev/null && ! command -v qmake &> /dev/null; then
-    echo "Error: Qt6 not found. Install with: brew install qt@6"
-    exit 1
+# Qt6 is found by CMake via CMAKE_PREFIX_PATH; optional check for Homebrew path
+if [ -z "$CMAKE_PREFIX_PATH" ] && [ ! -d "/opt/homebrew/opt/qt@6" ] && [ ! -d "/usr/local/opt/qt@6" ]; then
+    echo "Note: Qt6 path not set. If configure fails, use: export CMAKE_PREFIX_PATH=/opt/homebrew/opt/qt@6"
 fi
 
 if ! command -v ffmpeg &> /dev/null; then

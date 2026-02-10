@@ -23,18 +23,95 @@ void GainFilter::process(int16_t* samples, int sampleCount, int channels, int sa
 //=============================================================================
 QString EQFilter::name() const { return "Equalizer"; }
 
+// Helper to calculate Biquad coefficients (RBJ EQ)
+void calculateLowShelf(float freq, float q, float dbGain, float sr, float& b0, float& b1, float& b2, float& a1, float& a2) {
+    float A = std::pow(10.0f, dbGain / 40.0f);
+    float w0 = 2.0f * M_PI * freq / sr;
+    float alpha = std::sin(w0) / 2.0f * std::sqrt((A + 1.0f / A) * (1.0f / q - 1.0f) + 2.0f);
+    float cosw0 = std::cos(w0);
+    float norm = 1.0f / ((A + 1.0f) + (A - 1.0f) * cosw0 + 2.0f * std::sqrt(A) * alpha);
+    b0 = A * ((A + 1.0f) - (A - 1.0f) * cosw0 + 2.0f * std::sqrt(A) * alpha) * norm;
+    b1 = 2.0f * A * ((A - 1.0f) - (A + 1.0f) * cosw0) * norm;
+    b2 = A * ((A + 1.0f) - (A - 1.0f) * cosw0 - 2.0f * std::sqrt(A) * alpha) * norm;
+    a1 = -2.0f * ((A - 1.0f) + (A + 1.0f) * cosw0) * norm;
+    a2 = ((A + 1.0f) + (A - 1.0f) * cosw0 - 2.0f * std::sqrt(A) * alpha) * norm;
+}
+
+void calculateHighShelf(float freq, float q, float dbGain, float sr, float& b0, float& b1, float& b2, float& a1, float& a2) {
+    float A = std::pow(10.0f, dbGain / 40.0f);
+    float w0 = 2.0f * M_PI * freq / sr;
+    float alpha = std::sin(w0) / 2.0f * std::sqrt((A + 1.0f / A) * (1.0f / q - 1.0f) + 2.0f);
+    float cosw0 = std::cos(w0);
+    float norm = 1.0f / ((A + 1.0f) - (A - 1.0f) * cosw0 + 2.0f * std::sqrt(A) * alpha);
+    b0 = A * ((A + 1.0f) + (A - 1.0f) * cosw0 + 2.0f * std::sqrt(A) * alpha) * norm;
+    b1 = -2.0f * A * ((A - 1.0f) + (A + 1.0f) * cosw0) * norm;
+    b2 = A * ((A + 1.0f) + (A - 1.0f) * cosw0 - 2.0f * std::sqrt(A) * alpha) * norm;
+    a1 = 2.0f * ((A - 1.0f) - (A + 1.0f) * cosw0) * norm;
+    a2 = ((A + 1.0f) - (A - 1.0f) * cosw0 - 2.0f * std::sqrt(A) * alpha) * norm;
+}
+
+void calculatePeaking(float freq, float q, float dbGain, float sr, float& b0, float& b1, float& b2, float& a1, float& a2) {
+    float A = std::pow(10.0f, dbGain / 40.0f);
+    float w0 = 2.0f * M_PI * freq / sr;
+    float alpha = std::sin(w0) / (2.0f * q);
+    float cosw0 = std::cos(w0);
+    float norm = 1.0f / (1.0f + alpha / A);
+    b0 = (1.0f + alpha * A) * norm;
+    b1 = -2.0f * cosw0 * norm;
+    b2 = (1.0f - alpha * A) * norm;
+    a1 = -2.0f * cosw0 * norm;
+    a2 = (1.0f - alpha / A) * norm;
+}
+
 void EQFilter::process(int16_t* samples, int sampleCount, int channels, int sampleRate) {
     if (!m_enabled) return;
 
-    // TODO: Implement proper Biquad coefficients for Low/Mid/High shelving
-    // For now, this is a placeholder that applies gain to frequency ranges
-    // A real implementation would use DSP filters.
-    
-    // Simple mock: just apply the mid gain as it's the most common
-    float gain = std::pow(10.0f, m_midGain / 20.0f);
-    int total = sampleCount * channels;
-    for (int i = 0; i < total; ++i) {
-        samples[i] = static_cast<int16_t>(std::clamp(samples[i] * gain, -32768.0f, 32767.0f));
+    if (m_states.size() != static_cast<size_t>(channels * 3)) {
+        m_states.assign(channels * 3, BiquadState());
+    }
+
+    float b0, b1, b2, a1, a2;
+    std::vector<float> floatSamples(sampleCount * channels);
+    for (int i = 0; i < sampleCount * channels; ++i) floatSamples[i] = samples[i] / 32768.0f;
+
+    // Apply Low Band (80Hz)
+    calculateLowShelf(80.0f, 0.707f, m_lowGain, sampleRate, b0, b1, b2, a1, a2);
+    for (int c = 0; c < channels; ++c) {
+        for (int i = 0; i < sampleCount; ++i) {
+            float x0 = floatSamples[i * channels + c];
+            float y0 = b0 * x0 + b1 * m_states[c * 3 + 0].x1 + b2 * m_states[c * 3 + 0].x2 - a1 * m_states[c * 3 + 0].y1 - a2 * m_states[c * 3 + 0].y2;
+            m_states[c * 3 + 0].x2 = m_states[c * 3 + 0].x1; m_states[c * 3 + 0].x1 = x0;
+            m_states[c * 3 + 0].y2 = m_states[c * 3 + 0].y1; m_states[c * 3 + 0].y1 = y0;
+            floatSamples[i * channels + c] = y0;
+        }
+    }
+
+    // Apply Mid Band (1kHz)
+    calculatePeaking(1000.0f, 1.0f, m_midGain, sampleRate, b0, b1, b2, a1, a2);
+    for (int c = 0; c < channels; ++c) {
+        for (int i = 0; i < sampleCount; ++i) {
+            float x0 = floatSamples[i * channels + c];
+            float y0 = b0 * x0 + b1 * m_states[c * 3 + 1].x1 + b2 * m_states[c * 3 + 1].x2 - a1 * m_states[c * 3 + 1].y1 - a2 * m_states[c * 3 + 1].y2;
+            m_states[c * 3 + 1].x2 = m_states[c * 3 + 1].x1; m_states[c * 3 + 1].x1 = x0;
+            m_states[c * 3 + 1].y2 = m_states[c * 3 + 1].y1; m_states[c * 3 + 1].y1 = y0;
+            floatSamples[i * channels + c] = y0;
+        }
+    }
+
+    // Apply High Band (10kHz)
+    calculateHighShelf(10000.0f, 0.707f, m_highGain, sampleRate, b0, b1, b2, a1, a2);
+    for (int c = 0; c < channels; ++c) {
+        for (int i = 0; i < sampleCount; ++i) {
+            float x0 = floatSamples[i * channels + c];
+            float y0 = b0 * x0 + b1 * m_states[c * 3 + 2].x1 + b2 * m_states[c * 3 + 2].x2 - a1 * m_states[c * 3 + 2].y1 - a2 * m_states[c * 3 + 2].y2;
+            m_states[c * 3 + 2].x2 = m_states[c * 3 + 2].x1; m_states[c * 3 + 2].x1 = x0;
+            m_states[c * 3 + 2].y2 = m_states[c * 3 + 2].y1; m_states[c * 3 + 2].y1 = y0;
+            floatSamples[i * channels + c] = y0;
+        }
+    }
+
+    for (int i = 0; i < sampleCount * channels; ++i) {
+        samples[i] = static_cast<int16_t>(std::clamp(floatSamples[i] * 32768.0f, -32768.0f, 32767.0f));
     }
 }
 

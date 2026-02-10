@@ -87,12 +87,14 @@ private:
     QTabWidget* m_tabWidget = nullptr;
     
     // Video settings
-    QComboBox* m_aspectRatioCombo = nullptr;  // Output format: 16:9, 9:16, 1:1, etc.
+    QComboBox* m_aspectRatioCombo = nullptr;
     QComboBox* m_resolutionCombo = nullptr;
     QSpinBox* m_fpsSpinBox = nullptr;
     QComboBox* m_codecCombo = nullptr;
     QSpinBox* m_videoBitrateSpinBox = nullptr;
     QComboBox* m_videoQualityPresetCombo = nullptr;
+    
+    // Video Filters
     
     // Audio settings
     QComboBox* m_micDeviceCombo = nullptr;

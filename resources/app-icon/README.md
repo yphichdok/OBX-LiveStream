@@ -4,13 +4,13 @@
 
 ## macOS (.app bundle)
 
-- **File name:** `AppIcon.icns`
+- **File name:** `OBX_LIVESTREAM_LOGO.icns` (used by CMake and Info.plist)
 - **Format:** macOS icon set (`.icns`)
-- **Location:** this folder: `resources/app-icon/AppIcon.icns`
+- **Location:** this folder: `resources/app-icon/OBX_LIVESTREAM_LOGO.icns`
 
 The icon will be used for the application in the Dock, Finder, and when switching apps.
 
-### Creating AppIcon.icns from a PNG
+### Creating OBX_LIVESTREAM_LOGO.icns from a PNG
 
 1. Create an iconset folder with the required sizes (e.g. in Terminal):
 
@@ -25,11 +25,11 @@ The icon will be used for the application in the Dock, Finder, and when switchin
 3. Convert to .icns:
 
    ```bash
-   iconutil -c icns AppIcon.iconset -o AppIcon.icns
+   iconutil -c icns AppIcon.iconset -o OBX_LIVESTREAM_LOGO.icns
    ```
 
-4. Copy `AppIcon.icns` into this folder:  
-   `OBX LIVESTREAM/resources/app-icon/AppIcon.icns`
+4. Copy `OBX_LIVESTREAM_LOGO.icns` into this folder:  
+   `OBX LIVESTREAM/resources/app-icon/OBX_LIVESTREAM_LOGO.icns`
 
 5. Rebuild the project. The app bundle will show your icon.
 

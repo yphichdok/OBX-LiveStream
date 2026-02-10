@@ -68,6 +68,11 @@ public:
      */
     void setMuted(bool muted) { m_muted = muted; }
     bool isMuted() const { return m_muted; }
+    
+    /**
+     * @brief Feed external audio data into the filter chain and volume control
+     */
+    void pushAudioData(const QByteArray& data, int sampleCount);
 
     /**
      * @brief Add an audio filter to the chain
@@ -78,6 +83,11 @@ public:
      * @brief Remove all filters
      */
     void clearFilters();
+
+    /**
+     * @brief Ensure broadcast-quality default filters are in the chain (noise gate, light compression, clarity). Idempotent if filters already exist.
+     */
+    void ensureBroadcastDefaultFilters();
 
     /**
      * @brief Get active filters

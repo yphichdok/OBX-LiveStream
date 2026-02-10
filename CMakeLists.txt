@@ -73,6 +73,7 @@ set(CORE_SOURCES
     src/core/AutoSwitcher.cpp
     src/core/CaptureManager.cpp
     src/core/AudioFilters.cpp
+    src/core/VideoFilters.cpp
 )
 
 # Platform-specific video capture
@@ -95,6 +96,8 @@ set(CORE_HEADERS
     src/core/Recorder.h
     src/core/AutoSwitcher.h
     src/core/CaptureManager.h
+    src/core/VideoFilter.h
+    src/core/VideoFilters.h
 )
 
 set(UI_SOURCES

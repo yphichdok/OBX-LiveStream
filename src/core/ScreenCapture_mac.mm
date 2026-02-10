@@ -26,6 +26,27 @@
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
+    if (type == SCStreamOutputTypeAudio) {
+        AudioBufferList bufferList;
+        CMBlockBufferRef blockBuffer = nullptr;
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer, nullptr, &bufferList, sizeof(bufferList), nullptr, nullptr, 0, &blockBuffer);
+        
+        if (bufferList.mNumberBuffers > 0) {
+            void* data = bufferList.mBuffers[0].mData;
+            uint32_t dataSize = bufferList.mBuffers[0].mDataByteSize;
+            int sampleCount = dataSize / (2 * sizeof(int16_t)); // Assuming stereo 16-bit
+            
+            QByteArray audioData((const char*)data, dataSize);
+            Core::ScreenCapture* capturePtr = _capture;
+            QMetaObject::invokeMethod(capturePtr, [capturePtr, audioData, sampleCount]() {
+                emit capturePtr->audioReady(audioData, sampleCount);
+            }, Qt::QueuedConnection);
+        }
+        
+        if (blockBuffer) CFRelease(blockBuffer);
+        return;
+    }
+
     if (type != SCStreamOutputTypeScreen) {
         return;
     }
@@ -139,6 +160,9 @@ public:
         config.minimumFrameInterval = CMTimeMake(1, fps);
         config.pixelFormat = kCVPixelFormatType_32BGRA;
         config.showsCursor = YES;
+        config.capturesAudio = YES;
+        config.sampleRate = 48000;
+        config.channelCount = 2;
         
         if (!region.isEmpty()) {
             config.sourceRect = CGRectMake(region.x(), region.y(), region.width(), region.height());
@@ -150,9 +174,10 @@ public:
         // Create stream
         stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:delegate];
         
-        // Add output
+        // Add outputs
         NSError* outputError = nil;
         [stream addStreamOutput:delegate type:SCStreamOutputTypeScreen sampleHandlerQueue:delegate.captureQueue error:&outputError];
+        [stream addStreamOutput:delegate type:SCStreamOutputTypeAudio sampleHandlerQueue:delegate.captureQueue error:&outputError];
         
         if (outputError) {
             qWarning() << "Failed to add stream output:" << QString::fromNSString(outputError.localizedDescription);

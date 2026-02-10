@@ -54,6 +54,7 @@ signals:
     void sourceVisibilityChanged(const QString& sourceId, bool visible);
     void sourcePropertiesRequested(const QString& sourceId);
     void sourcePropertiesApplied(const QString& sourceId);
+    void filtersChanged(const QString& sourceId, int skin, int b, int c, int s, int e, int g, int pink, int cine, bool mono, int grind);
 
 private slots:
     void onSelectionChanged();

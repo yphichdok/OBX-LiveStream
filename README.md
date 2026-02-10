@@ -297,6 +297,10 @@ Personal use project. Modify and extend as needed.
 
 This is a personal project template. Feel free to fork and customize for your needs.
 
+## Contributors
+
+Contributor acknowledgments are for people only; automated or AI-assisted tooling is not listed.
+
 ## Acknowledgments
 
 - Built with Qt6 and FFmpeg

@@ -154,12 +154,13 @@ void SettingsDialog::setupAudioTab() {
     m_channelsCombo->setCurrentIndex(1);
     formLayout->addRow("Channels:", m_channelsCombo);
     
-    // Audio bitrate
+    // Audio bitrate (256 kbps = broadcast-quality default)
     m_audioBitrateSpinBox = new QSpinBox();
     m_audioBitrateSpinBox->setRange(64, 320);
-    m_audioBitrateSpinBox->setValue(192);
+    m_audioBitrateSpinBox->setValue(256);
     m_audioBitrateSpinBox->setSuffix(" kbps");
     m_audioBitrateSpinBox->setSingleStep(32);
+    m_audioBitrateSpinBox->setToolTip("Higher bitrate = cleaner sound. 256 kbps recommended for broadcast.");
     formLayout->addRow("Audio Bitrate:", m_audioBitrateSpinBox);
     
     audioGroup->setLayout(formLayout);
@@ -402,7 +403,7 @@ void SettingsDialog::onRestoreDefaults() {
     if (m_micDeviceCombo && m_micDeviceCombo->count() > 0) m_micDeviceCombo->setCurrentIndex(0);
     m_sampleRateCombo->setCurrentIndex(1);
     m_channelsCombo->setCurrentIndex(1);
-    m_audioBitrateSpinBox->setValue(192);
+    m_audioBitrateSpinBox->setValue(256);
     m_inactivityTimeoutSpinBox->setValue(30);
     m_autoSwitchEnabledCheck->setChecked(false);
     m_autoCycleEnabledCheck->setChecked(false);
@@ -471,7 +472,7 @@ void SettingsDialog::loadSettings() {
         int i = s.value("channels", 1).toInt();
         if (i >= 0 && i < m_channelsCombo->count()) m_channelsCombo->setCurrentIndex(i);
     }
-    if (m_audioBitrateSpinBox) m_audioBitrateSpinBox->setValue(s.value("audioBitrate", 192).toInt());
+    if (m_audioBitrateSpinBox) m_audioBitrateSpinBox->setValue(s.value("audioBitrate", 256).toInt());
     s.endGroup();
 
     s.beginGroup("Recording");
@@ -494,6 +495,7 @@ void SettingsDialog::loadSettings() {
     if (m_showFPSCheck) m_showFPSCheck->setChecked(s.value("showFPS", false).toBool());
     if (m_hardwareAccelCheck) m_hardwareAccelCheck->setChecked(s.value("hardwareAccel", true).toBool());
     s.endGroup();
+
 }
 
 void SettingsDialog::saveSettings() {
@@ -535,6 +537,7 @@ void SettingsDialog::saveSettings() {
     if (m_showFPSCheck) s.setValue("showFPS", m_showFPSCheck->isChecked());
     if (m_hardwareAccelCheck) s.setValue("hardwareAccel", m_hardwareAccelCheck->isChecked());
     s.endGroup();
+
 }
 
 } // namespace UI

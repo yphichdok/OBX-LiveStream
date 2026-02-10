@@ -38,6 +38,7 @@ public:
 
 signals:
     void propertiesChanged(const QString& sourceId);
+    void filtersChanged(const QString& sourceId, int skin, int b, int c, int s, int e, int g, int pink, int cine, bool mono, int grind);
 
 private:
     std::shared_ptr<Core::Source> m_source;
@@ -63,13 +64,40 @@ private:
     void setupGeneralGroup();
     void setupTransformGroup();
     void setupAppearanceGroup();
+    void setupFiltersTab();
     void setupSourceSpecificGroup();
     void loadValues();
+    void onFilterSliderChanged();
     
     QGroupBox* createGeneralGroup();
     QGroupBox* createTransformGroup();
     QGroupBox* createAppearanceGroup();
+    QGroupBox* createFiltersGroup();
     QGroupBox* createSourceSpecificGroup();
+
+    // Filters
+    QSlider* m_skinSmoothSlider = nullptr;
+    QSlider* m_brightnessSlider = nullptr;
+    QSlider* m_contrastSlider = nullptr;
+    QSlider* m_saturationSlider = nullptr;
+    QSlider* m_exposureSlider = nullptr;
+    QSlider* m_gammaSlider = nullptr;
+    
+    QLabel* m_skinSmoothValLabel = nullptr;
+    QLabel* m_brightnessValLabel = nullptr;
+    QLabel* m_contrastValLabel = nullptr;
+    QLabel* m_saturationValLabel = nullptr;
+    QLabel* m_exposureValLabel = nullptr;
+    QLabel* m_gammaValLabel = nullptr;
+    
+    // Specialized Filters
+    QSlider* m_pinkSlider = nullptr;
+    QLabel* m_pinkValLabel = nullptr;
+    QSlider* m_cineSlider = nullptr;
+    QLabel* m_cineValLabel = nullptr;
+    QCheckBox* m_monoCheckbox = nullptr;
+    QSlider* m_grindSlider = nullptr;
+    QLabel* m_grindValLabel = nullptr;
 };
 
 } // namespace UI
