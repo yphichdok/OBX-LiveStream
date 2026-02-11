@@ -28,6 +28,11 @@ public:
      * @brief Set the scene to interact with
      */
     void setScene(std::shared_ptr<Core::Scene> scene);
+
+    /**
+     * @brief Set the selected source by ID (e.g. when selection comes from source list). Shows green selection in preview.
+     */
+    void setSelectedSourceId(const QString& sourceId);
     
     /**
      * @brief Enable/disable interaction
@@ -44,6 +49,8 @@ public:
 signals:
     void sourceBoundsChanged(const QString& sourceId, const QRect& bounds);
     void sourceSelected(const QString& sourceId);
+    /** Emitted when source data (e.g. zoom, corner radius) changes so preview can refresh in real time */
+    void previewRefreshRequested();
 
 protected:
     void paintGL() override;

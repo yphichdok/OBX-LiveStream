@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "AppStyle.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -8,6 +9,8 @@
 #include <QFileDialog>
 #include <QStandardPaths>
 #include <QSettings>
+#include <QUrl>
+#include <QTextEdit>
 
 namespace UI {
 
@@ -31,8 +34,10 @@ void SettingsDialog::setupUI() {
     setupVideoTab();
     setupAudioTab();
     setupRecordingTab();
+    setupStreamingTab();
     setupAutoSwitcherTab();
     setupGeneralTab();
+    setupHotkeysTab();
     
     mainLayout->addWidget(m_tabWidget);
     
@@ -53,6 +58,42 @@ void SettingsDialog::setupVideoTab() {
     
     QGroupBox* videoGroup = new QGroupBox("Video Settings");
     QFormLayout* formLayout = new QFormLayout();
+    
+    // Professional output preset (one-click)
+    QComboBox* presetCombo = new QComboBox();
+    presetCombo->addItem("Streaming (720p, 4.5 Mbps)", "streaming");
+    presetCombo->addItem("High Quality (1080p, 10 Mbps)", "high");
+    presetCombo->addItem("Broadcast (1080p, 25 Mbps)", "broadcast");
+    presetCombo->addItem("Master (1080p, 50 Mbps)", "master");
+    presetCombo->addItem("4K Pro (2160p, 50 Mbps)", "4k");
+    presetCombo->setToolTip("One-click preset for common use cases.");
+    connect(presetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int index) {
+        QComboBox* p = qobject_cast<QComboBox*>(sender());
+        if (!p) return;
+        QString id = p->itemData(index).toString();
+        if (id == "streaming") {
+            m_resolutionCombo->setCurrentIndex(1);
+            m_videoBitrateSpinBox->setValue(4500);
+            m_videoQualityPresetCombo->setCurrentIndex(0);
+        } else if (id == "high") {
+            m_resolutionCombo->setCurrentIndex(0);
+            m_videoBitrateSpinBox->setValue(10000);
+            m_videoQualityPresetCombo->setCurrentIndex(1);
+        } else if (id == "broadcast") {
+            m_resolutionCombo->setCurrentIndex(0);
+            m_videoBitrateSpinBox->setValue(25000);
+            m_videoQualityPresetCombo->setCurrentIndex(2);
+        } else if (id == "master") {
+            m_resolutionCombo->setCurrentIndex(0);
+            m_videoBitrateSpinBox->setValue(50000);
+            m_videoQualityPresetCombo->setCurrentIndex(3);
+        } else if (id == "4k") {
+            m_resolutionCombo->setCurrentIndex(2);
+            m_videoBitrateSpinBox->setValue(50000);
+            m_videoQualityPresetCombo->setCurrentIndex(3);
+        }
+    });
+    formLayout->addRow("Output Preset:", presetCombo);
     
     // Output / Canvas aspect ratio (camera and preview default: landscape 16:9)
     m_aspectRatioCombo = new QComboBox();
@@ -80,13 +121,21 @@ void SettingsDialog::setupVideoTab() {
     m_fpsSpinBox->setSuffix(" fps");
     formLayout->addRow("Frame Rate:", m_fpsSpinBox);
     
-    // Codec
+    // Codec — Step 4: Hardware-first with fallback (VideoToolbox → software)
     m_codecCombo = new QComboBox();
-    m_codecCombo->addItem("H.264", static_cast<int>(Core::Recorder::Codec::H264));
-    m_codecCombo->addItem("H.265", static_cast<int>(Core::Recorder::Codec::H265));
 #ifdef PLATFORM_MACOS
-    m_codecCombo->addItem("H.264 (VideoToolbox)", static_cast<int>(Core::Recorder::Codec::H264_VIDEOTOOLBOX));
-    m_codecCombo->addItem("H.265 (VideoToolbox)", static_cast<int>(Core::Recorder::Codec::H265_VIDEOTOOLBOX));
+    m_codecCombo->addItem("H.265 (recommended)", static_cast<int>(Core::Recorder::Codec::H265));
+    m_codecCombo->addItem("H.264", static_cast<int>(Core::Recorder::Codec::H264));
+    m_codecCombo->addItem("AV1", static_cast<int>(Core::Recorder::Codec::AV1));
+    m_codecCombo->addItem("ProRes 422 HQ (broadcast)", static_cast<int>(Core::Recorder::Codec::PRORES_422));
+    m_codecCombo->addItem("H.264 (libx264 only)", static_cast<int>(Core::Recorder::Codec::H264_SOFTWARE));
+    m_codecCombo->addItem("H.265 (libx265 only)", static_cast<int>(Core::Recorder::Codec::H265_SOFTWARE));
+#else
+    m_codecCombo->addItem("H.265", static_cast<int>(Core::Recorder::Codec::H265));
+    m_codecCombo->addItem("H.264", static_cast<int>(Core::Recorder::Codec::H264));
+    m_codecCombo->addItem("AV1", static_cast<int>(Core::Recorder::Codec::AV1));
+    m_codecCombo->addItem("H.264 (libx264 only)", static_cast<int>(Core::Recorder::Codec::H264_SOFTWARE));
+    m_codecCombo->addItem("H.265 (libx265 only)", static_cast<int>(Core::Recorder::Codec::H265_SOFTWARE));
 #endif
     connect(m_codecCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &SettingsDialog::onCodecChanged);
@@ -139,10 +188,11 @@ void SettingsDialog::setupAudioTab() {
     refreshMicDeviceList();
     formLayout->addRow("Microphone:", m_micDeviceCombo);
 
-    // Sample rate (quality: 48 kHz recommended for capture)
+    // Sample rate (48 kHz broadcast standard; 96 kHz for high-end)
     m_sampleRateCombo = new QComboBox();
     m_sampleRateCombo->addItem("44100 Hz", 44100);
-    m_sampleRateCombo->addItem("48000 Hz", 48000);
+    m_sampleRateCombo->addItem("48000 Hz (broadcast)", 48000);
+    m_sampleRateCombo->addItem("96000 Hz (high-end)", 96000);
     m_sampleRateCombo->setCurrentIndex(1);
     m_sampleRateCombo->setToolTip("Higher sample rate improves capture quality. 48 kHz is recommended.");
     formLayout->addRow("Sample Rate:", m_sampleRateCombo);
@@ -196,6 +246,96 @@ void SettingsDialog::setupRecordingTab() {
     layout->addStretch();
     
     m_tabWidget->addTab(recordingTab, "Recording");
+}
+
+void SettingsDialog::setupStreamingTab() {
+    QWidget* streamingTab = new QWidget();
+    QVBoxLayout* layout = new QVBoxLayout(streamingTab);
+
+    QGroupBox* streamGroup = new QGroupBox("Live Stream (RTMP)");
+    QVBoxLayout* groupLayout = new QVBoxLayout(streamGroup);
+
+    QFormLayout* topForm = new QFormLayout();
+    m_streamPlatformCombo = new QComboBox();
+    m_streamPlatformCombo->addItem("YouTube", "youtube");
+    m_streamPlatformCombo->addItem("Facebook", "facebook");
+    m_streamPlatformCombo->addItem("Twitch", "twitch");
+    m_streamPlatformCombo->addItem("Other / Custom URL", "custom");
+    m_streamPlatformCombo->setToolTip("Select platform or use a custom RTMP URL.");
+    topForm->addRow("Platform:", m_streamPlatformCombo);
+    groupLayout->addLayout(topForm);
+
+    QFormLayout* formLayout = new QFormLayout();
+    m_streamServerEdit = new QLineEdit();
+    m_streamServerEdit->setPlaceholderText("e.g. rtmp://a.rtmp.youtube.com/live2");
+    m_streamServerEdit->setText("rtmp://a.rtmp.youtube.com/live2");
+    m_streamServerEdit->setToolTip("RTMP server URL (without stream key).");
+    formLayout->addRow("Server URL:", m_streamServerEdit);
+
+    QHBoxLayout* keyRow = new QHBoxLayout();
+    m_streamKeyEdit = new QLineEdit();
+    m_streamKeyEdit->setPlaceholderText("Paste your stream key (required for Go Live)");
+    m_streamKeyEdit->setEchoMode(QLineEdit::Password);
+    m_streamKeyEdit->setToolTip("Stream key from YouTube Studio, Facebook Live, Twitch Dashboard, etc. Required to go live.");
+    keyRow->addWidget(m_streamKeyEdit);
+    QCheckBox* showKeyCheck = new QCheckBox("Show");
+    showKeyCheck->setToolTip("Show stream key as plain text");
+    connect(showKeyCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_streamKeyEdit->setEchoMode(checked ? QLineEdit::Normal : QLineEdit::Password);
+    });
+    keyRow->addWidget(showKeyCheck);
+    formLayout->addRow("Stream Key (required):", keyRow);
+
+    m_streamPresetWidget = new QWidget();
+    QVBoxLayout* presetLayout = new QVBoxLayout(m_streamPresetWidget);
+    presetLayout->setContentsMargins(0, 0, 0, 0);
+    presetLayout->addLayout(formLayout);
+    groupLayout->addWidget(m_streamPresetWidget);
+
+    QFormLayout* customForm = new QFormLayout();
+    m_streamCustomUrlEdit = new QLineEdit();
+    m_streamCustomUrlEdit->setPlaceholderText("rtmp://server/app/stream_key");
+    m_streamCustomUrlEdit->setToolTip("Full RTMP URL for any service (e.g. LinkedIn, Periscope, custom server).");
+    customForm->addRow("RTMP URL:", m_streamCustomUrlEdit);
+    m_streamCustomWidget = new QWidget();
+    QVBoxLayout* customLayout = new QVBoxLayout(m_streamCustomWidget);
+    customLayout->setContentsMargins(0, 0, 0, 0);
+    customLayout->addLayout(customForm);
+    groupLayout->addWidget(m_streamCustomWidget);
+    m_streamCustomWidget->setVisible(false);
+
+    auto updateStreamPreset = [this]() {
+        QString platform = m_streamPlatformCombo->currentData().toString();
+        if (platform == "youtube") {
+            m_streamServerEdit->setText("rtmp://a.rtmp.youtube.com/live2");
+        } else if (platform == "facebook") {
+            m_streamServerEdit->setText("rtmps://live-api-s.facebook.com:443/rtmp");
+        } else if (platform == "twitch") {
+            m_streamServerEdit->setText("rtmp://live.twitch.tv/app");
+        }
+        bool isCustom = (platform == "custom");
+        m_streamPresetWidget->setVisible(!isCustom);
+        m_streamCustomWidget->setVisible(isCustom);
+    };
+
+    connect(m_streamPlatformCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, updateStreamPreset);
+    updateStreamPreset();
+
+    QLabel* streamHint = new QLabel("Get your stream key from: YouTube Studio → Go live → Stream key; "
+                                    "Facebook Live Producer; Twitch Dashboard → Stream key; etc.");
+    streamHint->setWordWrap(true);
+    streamHint->setObjectName("streamHint");
+    groupLayout->addWidget(streamHint);
+
+    QLabel* goLiveHint = new QLabel("After entering your stream key above, click OK and then click \"Go Live\" in the main toolbar.");
+    goLiveHint->setWordWrap(true);
+    goLiveHint->setObjectName("goLiveHint");
+    groupLayout->addWidget(goLiveHint);
+
+    layout->addWidget(streamGroup);
+    layout->addStretch();
+
+    m_tabWidget->addTab(streamingTab, "Streaming");
 }
 
 void SettingsDialog::setupAutoSwitcherTab() {
@@ -253,22 +393,68 @@ void SettingsDialog::setupAutoSwitcherTab() {
 void SettingsDialog::setupGeneralTab() {
     QWidget* generalTab = new QWidget();
     QVBoxLayout* layout = new QVBoxLayout(generalTab);
-    
+
     QGroupBox* generalGroup = new QGroupBox("General Settings");
     QVBoxLayout* groupLayout = new QVBoxLayout();
-    
+
+    QFormLayout* formLayout = new QFormLayout();
+    m_themeCombo = new QComboBox();
+    for (const QString& id : UI::themeIds()) {
+        m_themeCombo->addItem(UI::themeDisplayName(id), id);
+    }
+    m_themeCombo->setToolTip("App appearance. Change takes effect when you click OK.");
+    formLayout->addRow("Theme:", m_themeCombo);
+    groupLayout->addLayout(formLayout);
+
     m_showFPSCheck = new QCheckBox("Show FPS counter in preview");
     groupLayout->addWidget(m_showFPSCheck);
-    
+
     m_hardwareAccelCheck = new QCheckBox("Use hardware acceleration (GPU)");
     m_hardwareAccelCheck->setChecked(true);
     groupLayout->addWidget(m_hardwareAccelCheck);
-    
+
     generalGroup->setLayout(groupLayout);
     layout->addWidget(generalGroup);
     layout->addStretch();
-    
+
     m_tabWidget->addTab(generalTab, "General");
+}
+
+void SettingsDialog::setupHotkeysTab() {
+    QWidget* hotkeysTab = new QWidget();
+    QVBoxLayout* layout = new QVBoxLayout(hotkeysTab);
+
+    QGroupBox* hotkeysGroup = new QGroupBox("Keyboard Shortcuts");
+    QVBoxLayout* groupLayout = new QVBoxLayout();
+
+    QTextEdit* hotkeysText = new QTextEdit();
+    hotkeysText->setReadOnly(true);
+    hotkeysText->setPlainText(
+        "Recording & Streaming\n"
+        "  Ctrl+R         Start/Stop Recording\n"
+        "  Ctrl+L         Go Live / End Stream\n\n"
+        "Studio Mode\n"
+        "  T              Transition Preview to Program\n\n"
+        "Scene Selection\n"
+        "  Ctrl+1–9       Select scene 1–9 for preview\n\n"
+        "Panels\n"
+        "  Ctrl+Shift+R   Reset dock layout\n"
+        "  Ctrl+D         Duplicate (in Scenes/Sources)\n"
+        "  Ctrl+C         Copy | Ctrl+V Paste\n"
+        "  Ctrl+↑/↓       Move source up/down\n\n"
+        "General\n"
+        "  Ctrl+,         Settings\n"
+        "  Ctrl+Q         Quit\n"
+        "  F1             Keyboard Shortcuts"
+    );
+    hotkeysText->setMaximumHeight(320);
+    groupLayout->addWidget(hotkeysText);
+
+    hotkeysGroup->setLayout(groupLayout);
+    layout->addWidget(hotkeysGroup);
+    layout->addStretch();
+
+    m_tabWidget->addTab(hotkeysTab, "Hotkeys");
 }
 
 Core::Recorder::Settings SettingsDialog::getRecorderSettings() const {
@@ -317,6 +503,18 @@ void SettingsDialog::setRecorderSettings(const Core::Recorder::Settings& setting
     m_outputPathEdit->setText(settings.outputPath);
 }
 
+QString SettingsDialog::getThemeId() const {
+    if (!m_themeCombo) return QStringLiteral("default");
+    QString id = m_themeCombo->currentData().toString();
+    return id.isEmpty() ? QStringLiteral("default") : id;
+}
+
+void SettingsDialog::setThemeId(const QString& themeId) {
+    if (!m_themeCombo) return;
+    int idx = m_themeCombo->findData(themeId);
+    if (idx >= 0) m_themeCombo->setCurrentIndex(idx);
+}
+
 bool SettingsDialog::isAutoSwitcherEnabled() const {
     return m_autoSwitchEnabledCheck->isChecked();
 }
@@ -349,6 +547,10 @@ void SettingsDialog::setCycleInterval(int seconds) {
     m_cycleIntervalSpinBox->setValue(seconds);
 }
 
+bool SettingsDialog::getShowFPS() const {
+    return m_showFPSCheck && m_showFPSCheck->isChecked();
+}
+
 QSize SettingsDialog::getOutputSize() const {
     // Use recording resolution so canvas, preview, and recording all match
     if (m_resolutionCombo && m_resolutionCombo->currentIndex() >= 0) {
@@ -361,9 +563,45 @@ QSize SettingsDialog::getOutputSize() const {
     return QSize(1920, 1080); // default 16:9 landscape
 }
 
+Core::Streamer::Settings SettingsDialog::getStreamerSettings() const {
+    Core::Streamer::Settings s;
+    QSize out = getOutputSize();
+    s.width = out.width();
+    s.height = out.height();
+    s.fps = m_fpsSpinBox->value();
+    s.videoBitrate = (m_videoBitrateSpinBox && m_videoBitrateSpinBox->value() > 0)
+        ? m_videoBitrateSpinBox->value() * 1000
+        : 4500000;
+    s.audioSampleRate = m_sampleRateCombo->currentData().toInt();
+    s.audioChannels = m_channelsCombo->currentData().toInt();
+    if (s.audioChannels <= 0) s.audioChannels = 2;
+    s.audioBitrate = m_audioBitrateSpinBox ? m_audioBitrateSpinBox->value() * 1000 : 256000;
+    s.audioInputDeviceId = m_micDeviceCombo->currentData().toString();
+    if (s.audioInputDeviceId.isEmpty()) s.audioInputDeviceId = QStringLiteral("default");
+
+    if (m_streamPlatformCombo->currentData().toString() == "custom") {
+        s.streamUrl = m_streamCustomUrlEdit->text().trimmed();
+    } else {
+        QString server = m_streamServerEdit->text().trimmed();
+        QString key = m_streamKeyEdit->text().trimmed();
+        // YouTube, Facebook, Twitch require the stream key in the URL; don't allow "go live" without it
+        if (key.isEmpty() || server.isEmpty()) {
+            s.streamUrl.clear();
+        } else {
+            if (server.endsWith('/')) server.chop(1);
+            // URL-encode the stream key so special characters (&, ?, =, spaces) don't break the RTMP URL
+            QString encodedKey = QString::fromUtf8(QUrl::toPercentEncoding(key, QByteArray("/")));
+            s.streamUrl = server + "/" + encodedKey;
+        }
+    }
+    return s;
+}
+
 void SettingsDialog::onAccepted() {
+    QString themeBefore = getThemeId();
     saveSettings();
     emit settingsChanged();
+    emit themeChanged(getThemeId());
     accept();
 }
 
@@ -386,12 +624,20 @@ void SettingsDialog::onCodecChanged(int index) {
         m_codecCombo->currentData().toInt());
     
     if (codec == Core::Recorder::Codec::H265 || 
-        codec == Core::Recorder::Codec::H265_VIDEOTOOLBOX) {
+        codec == Core::Recorder::Codec::H265_VIDEOTOOLBOX ||
+        codec == Core::Recorder::Codec::H265_SOFTWARE) {
         // H.265 can use lower bitrate for same quality
         if (m_videoBitrateSpinBox->value() >= 5000) {
             m_videoBitrateSpinBox->setValue(3000);
         }
+    } else if (codec == Core::Recorder::Codec::AV1 || 
+               codec == Core::Recorder::Codec::AV1_SVT) {
+        // AV1 can use lower bitrate for same quality
+        if (m_videoBitrateSpinBox->value() >= 5000) {
+            m_videoBitrateSpinBox->setValue(2500);
+        }
     }
+    // ProRes: bitrate ignored (profile-based quality)
 }
 
 void SettingsDialog::onRestoreDefaults() {
@@ -408,6 +654,7 @@ void SettingsDialog::onRestoreDefaults() {
     m_autoSwitchEnabledCheck->setChecked(false);
     m_autoCycleEnabledCheck->setChecked(false);
     m_cycleIntervalSpinBox->setValue(5);
+    if (m_themeCombo) setThemeId(QStringLiteral("default"));
     m_showFPSCheck->setChecked(false);
     m_hardwareAccelCheck->setChecked(true);
 }
@@ -418,6 +665,17 @@ void SettingsDialog::showAudioTab() {
         QString savedId = s.value("Audio/micDeviceId", "default").toString();
         refreshMicDeviceList(savedId);
         m_tabWidget->setCurrentIndex(1);
+    }
+}
+
+void SettingsDialog::showStreamingTab() {
+    if (m_tabWidget) {
+        for (int i = 0; i < m_tabWidget->count(); ++i) {
+            if (m_tabWidget->tabText(i) == "Streaming") {
+                m_tabWidget->setCurrentIndex(i);
+                break;
+            }
+        }
     }
 }
 
@@ -450,7 +708,14 @@ void SettingsDialog::loadSettings() {
     }
     if (m_fpsSpinBox) m_fpsSpinBox->setValue(s.value("fps", 30).toInt());
     if (m_codecCombo) {
-        int i = s.value("codec", 0).toInt();
+        int i = s.value("codec", -1).toInt();
+        if (i == -1) {
+#ifdef PLATFORM_MACOS
+            // Default to H.265 (hardware-first) on Mac
+            i = m_codecCombo->findData(static_cast<int>(Core::Recorder::Codec::H265));
+#endif
+            if (i < 0) i = 0;
+        }
         if (i >= 0 && i < m_codecCombo->count()) m_codecCombo->setCurrentIndex(i);
     }
     if (m_videoBitrateSpinBox) m_videoBitrateSpinBox->setValue(s.value("videoBitrate", 10000).toInt());
@@ -482,6 +747,19 @@ void SettingsDialog::loadSettings() {
     }
     s.endGroup();
 
+    s.beginGroup("Streaming");
+    if (m_streamPlatformCombo) {
+        int idx = s.value("platform", 0).toInt();
+        if (idx >= 0 && idx < m_streamPlatformCombo->count()) m_streamPlatformCombo->setCurrentIndex(idx);
+    }
+    if (m_streamServerEdit) {
+        QString v = s.value("serverUrl").toString();
+        if (!v.isEmpty()) m_streamServerEdit->setText(v);
+    }
+    if (m_streamKeyEdit) m_streamKeyEdit->setText(s.value("streamKey").toString());
+    if (m_streamCustomUrlEdit) m_streamCustomUrlEdit->setText(s.value("customUrl").toString());
+    s.endGroup();
+
     s.beginGroup("AutoSwitcher");
     if (m_autoSwitchEnabledCheck) m_autoSwitchEnabledCheck->setChecked(s.value("enabled", false).toBool());
     if (m_inactivityTimeoutSpinBox) m_inactivityTimeoutSpinBox->setValue(s.value("inactivityTimeout", 30).toInt());
@@ -492,6 +770,11 @@ void SettingsDialog::loadSettings() {
     s.endGroup();
 
     s.beginGroup("General");
+    if (m_themeCombo) {
+        QString theme = s.value("theme", "default").toString();
+        int idx = m_themeCombo->findData(theme);
+        if (idx >= 0) m_themeCombo->setCurrentIndex(idx);
+    }
     if (m_showFPSCheck) m_showFPSCheck->setChecked(s.value("showFPS", false).toBool());
     if (m_hardwareAccelCheck) m_hardwareAccelCheck->setChecked(s.value("hardwareAccel", true).toBool());
     s.endGroup();
@@ -524,6 +807,13 @@ void SettingsDialog::saveSettings() {
     if (m_outputPathEdit) s.setValue("outputPath", m_outputPathEdit->text());
     s.endGroup();
 
+    s.beginGroup("Streaming");
+    if (m_streamPlatformCombo) s.setValue("platform", m_streamPlatformCombo->currentIndex());
+    if (m_streamServerEdit) s.setValue("serverUrl", m_streamServerEdit->text());
+    if (m_streamKeyEdit) s.setValue("streamKey", m_streamKeyEdit->text());
+    if (m_streamCustomUrlEdit) s.setValue("customUrl", m_streamCustomUrlEdit->text());
+    s.endGroup();
+
     s.beginGroup("AutoSwitcher");
     if (m_autoSwitchEnabledCheck) s.setValue("enabled", m_autoSwitchEnabledCheck->isChecked());
     if (m_inactivityTimeoutSpinBox) s.setValue("inactivityTimeout", m_inactivityTimeoutSpinBox->value());
@@ -534,6 +824,7 @@ void SettingsDialog::saveSettings() {
     s.endGroup();
 
     s.beginGroup("General");
+    if (m_themeCombo) s.setValue("theme", getThemeId());
     if (m_showFPSCheck) s.setValue("showFPS", m_showFPSCheck->isChecked());
     if (m_hardwareAccelCheck) s.setValue("hardwareAccel", m_hardwareAccelCheck->isChecked());
     s.endGroup();

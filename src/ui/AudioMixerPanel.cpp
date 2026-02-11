@@ -2,7 +2,6 @@
 #include "AppStyle.h"
 #include "AppIcons.h"
 #include <QHBoxLayout>
-#include <QGroupBox>
 #include <QScrollArea>
 
 namespace UI {
@@ -20,100 +19,103 @@ AudioChannelStrip::AudioChannelStrip(const QString& name, QWidget* parent)
 
 void AudioChannelStrip::setupUI() {
     QVBoxLayout* layout = new QVBoxLayout(this);
-    layout->setSpacing(UI::Layout::PanelSpacing);
-    layout->setContentsMargins(UI::Layout::PanelMargin, UI::Layout::PanelMargin, UI::Layout::PanelMargin, UI::Layout::PanelMargin);
-    
+    layout->setSpacing(8);
+    layout->setContentsMargins(8, 8, 8, 8);
+    setStyleSheet(UI::PanelStyles::contentBox());
+
     // Channel name
     m_nameLabel = new QLabel(m_name);
     m_nameLabel->setAlignment(Qt::AlignCenter);
-    m_nameLabel->setStyleSheet("font-weight: 600; font-size: 11px; color: #a9b1d6;");
+    m_nameLabel->setObjectName(UI::PanelObjectNames::PanelListItemLabel);
+    m_nameLabel->setStyleSheet("font-weight: 700; font-size: 11px;");
     m_nameLabel->setWordWrap(true);
-    m_nameLabel->setMaximumHeight(40);
+    m_nameLabel->setMinimumHeight(28);
     layout->addWidget(m_nameLabel);
-    
-    // Level meter (vertical progress bar)
+
+    // Bars area: waveform on left, adjustment bar on right (parallel).
+    QHBoxLayout* barsLayout = new QHBoxLayout();
+    barsLayout->setSpacing(6);
+    barsLayout->setContentsMargins(0, 0, 0, 0);
+
+    // Waveform/level meter (vertical)
     m_levelMeter = new QProgressBar();
     m_levelMeter->setOrientation(Qt::Vertical);
     m_levelMeter->setRange(0, 100);
     m_levelMeter->setValue(0);
     m_levelMeter->setTextVisible(false);
-    m_levelMeter->setMinimumHeight(150); // Taller meter
-    m_levelMeter->setFixedWidth(12);    // Slimmer, more professional
+    m_levelMeter->setFixedWidth(12);
+    m_levelMeter->setFixedHeight(118);
     m_levelMeter->setStyleSheet(
-        "QProgressBar { border: 1px solid #24283b; border-radius: 2px; background: #1a1b26; padding: 1px; } "
+        "QProgressBar { border: 1px solid rgba(65, 72, 104, 0.4); border-radius: 4px; background: #0f111a; padding: 0px; } "
         "QProgressBar::chunk { "
         "  background: qlineargradient(x1:0, y1:1, x2:0, y2:0, "
-        "    stop:0 #73daca, stop:0.6 #73daca, " // Green (increased range)
-        "    stop:0.65 #e0af68, stop:0.85 #e0af68, " // Orange
-        "    stop:0.9 #f7768e, stop:1 #ff0000); " // Red/Crimson
-        "  border-radius: 1px; }"
+        "    stop:0 #73daca, stop:0.55 #c3e88d, "
+        "    stop:0.75 #ff9e64, stop:0.9 #f7768e, stop:1 #ff007c); "
+        "  border-radius: 2px; }"
     );
-    
-    QHBoxLayout* meterLayout = new QHBoxLayout();
-    meterLayout->addStretch();
-    meterLayout->addWidget(m_levelMeter);
-    meterLayout->addStretch();
-    layout->addLayout(meterLayout);
-    
-    // Volume slider (vertical)
+    barsLayout->addStretch();
+    barsLayout->addWidget(m_levelMeter);
+
+    // Adjustment bar next to waveform (vertical)
     m_volumeSlider = new QSlider(Qt::Vertical);
     m_volumeSlider->setRange(0, 100);
     m_volumeSlider->setValue(100);
-    m_volumeSlider->setMinimumHeight(100);
-    m_volumeSlider->setMaximumWidth(30);
+    m_volumeSlider->setFixedWidth(18);
+    m_volumeSlider->setFixedHeight(118);
     m_volumeSlider->setStyleSheet(
-        "QSlider::groove:vertical { width: 6px; background: #414868; border-radius: 3px; } "
+        "QSlider::groove:vertical { width: 5px; background: #414868; border-radius: 2px; } "
         "QSlider::handle:vertical { "
-        "  background: #7aa2f7; height: 14px; margin: 0 -4px; border-radius: 7px; } "
+        "  background: #7aa2f7; height: 12px; margin: 0 -4px; border-radius: 6px; } "
         "QSlider::handle:vertical:hover { background: #89b4fa; }"
     );
-    
+
     connect(m_volumeSlider, &QSlider::valueChanged, this, [this](int value) {
         m_volumeLabel->setText(QString("%1%").arg(value));
         if (!m_muted) {
             emit volumeChanged(value);
         }
     });
-    
-    QHBoxLayout* sliderLayout = new QHBoxLayout();
-    sliderLayout->addStretch();
-    sliderLayout->addWidget(m_volumeSlider);
-    sliderLayout->addStretch();
-    layout->addLayout(sliderLayout);
-    
+    barsLayout->addWidget(m_volumeSlider);
+    barsLayout->addStretch();
+    layout->addLayout(barsLayout);
+
     // Volume label
     m_volumeLabel = new QLabel("100%");
     m_volumeLabel->setAlignment(Qt::AlignCenter);
-    m_volumeLabel->setStyleSheet("font-size: 10px;");
+    m_volumeLabel->setStyleSheet(
+        "font-size: 11px; color: #9aa5ce; "
+        "background: transparent; border: none; padding: 0px;"
+    );
+    m_volumeLabel->setFixedHeight(18);
     layout->addWidget(m_volumeLabel);
-    
-    // Controls layout for mute and filter buttons
+
+    // Button bar (parallel controls)
     QHBoxLayout* controlsLayout = new QHBoxLayout();
-    controlsLayout->setSpacing(UI::Layout::PanelSpacing / 2);
+    controlsLayout->setSpacing(4);
     controlsLayout->setContentsMargins(0, 0, 0, 0);
 
     // Mute button
-    m_muteButton = new QPushButton("🔊");
+    m_muteButton = new QPushButton("Mute");
     m_muteButton->setCheckable(true);
-    m_muteButton->setFixedSize(32, 24);
-    m_muteButton->setStyleSheet("QPushButton { font-size: 14px; padding: 4px; } QPushButton:checked { background: #f7768e; border: none; color: #1a1b26; }");
+    m_muteButton->setFixedHeight(26);
+    m_muteButton->setFixedWidth(50);
+    m_muteButton->setStyleSheet("QPushButton { padding: 4px 8px; border-radius: 6px; font-size: 10px; font-weight: 600; }");
     connect(m_muteButton, &QPushButton::toggled, this, &AudioChannelStrip::setMuted);
     controlsLayout->addWidget(m_muteButton);
 
     m_filterButton = new QPushButton("Filters");
-    m_filterButton->setMinimumWidth(50);
-    m_filterButton->setFixedHeight(24);
+    m_filterButton->setFixedWidth(56);
+    m_filterButton->setFixedHeight(26);
     m_filterButton->setToolTip("Audio Filters & Properties");
-    m_filterButton->setStyleSheet("background: #565f89; border: none; border-radius: 4px; color: white; font-weight: bold; font-size: 10px;");
+    m_filterButton->setStyleSheet("QPushButton { padding: 4px 8px; border-radius: 6px; font-size: 10px; font-weight: 600; }");
     connect(m_filterButton, &QPushButton::clicked, this, &AudioChannelStrip::filterButtonClicked);
     controlsLayout->addWidget(m_filterButton);
 
     layout->addLayout(controlsLayout);
-    
     layout->addStretch();
-    
-    setMinimumWidth(100);
-    setMaximumWidth(150);
+
+    setMinimumWidth(124);
+    setMaximumWidth(124);
 }
 
 void AudioChannelStrip::setVolume(int volume) {
@@ -123,37 +125,40 @@ void AudioChannelStrip::setVolume(int volume) {
 void AudioChannelStrip::setMuted(bool muted) {
     m_muted = muted;
     updateMuteButton();
+    if (m_muted) {
+        m_currentLevel = 0.0f;
+        m_levelMeter->setValue(0);
+    }
     emit muteToggled(muted);
 }
 
 void AudioChannelStrip::setLevel(float level) {
+    // When muted, meter must show no activity (soundwave off)
+    if (m_muted) {
+        level = 0.0f;
+    }
     // 1. Logarithmic mapping (dB)
     // Range: -50dB (0.003) to 0dB (1.0)
     float db = (level > 0.00316f) ? 20.0f * std::log10(level) : -50.0f;
-    
     // Normalize -50dB..0dB to 0..100
     float targetLevel = std::max(0.0f, (db + 50.0f) * (100.0f / 50.0f));
-    
     // 2. Decay logic (Attack is immediate, Decay is smooth)
     if (targetLevel > m_currentLevel) {
-        m_currentLevel = targetLevel; // Immediate attack
+        m_currentLevel = targetLevel;
     } else {
-        // Slightly slower decay for better visibility
-        m_currentLevel = m_currentLevel * 0.92f + targetLevel * 0.08f; 
+        m_currentLevel = m_currentLevel * 0.92f + targetLevel * 0.08f;
     }
-    
     if (m_currentLevel < 1.0f) m_currentLevel = 0.0f;
-    
     m_levelMeter->setValue(static_cast<int>(m_currentLevel));
 }
 
 void AudioChannelStrip::updateMuteButton() {
     if (m_muted) {
-        m_muteButton->setText("🔇");
+        m_muteButton->setText("Muted");
         m_muteButton->setChecked(true);
         m_volumeSlider->setEnabled(false);
     } else {
-        m_muteButton->setText("🔊");
+        m_muteButton->setText("Mute");
         m_muteButton->setChecked(false);
         m_volumeSlider->setEnabled(true);
     }
@@ -176,34 +181,33 @@ void AudioMixerPanel::setupUI() {
     mainLayout->setContentsMargins(UI::Layout::PanelMargin, UI::Layout::PanelMargin, UI::Layout::PanelMargin, UI::Layout::PanelMargin);
     mainLayout->setSpacing(UI::Layout::PanelSpacing);
 
-    // Content area: same content box style as other docks
+    // Content area: uses global theme #panelScrollArea
     QScrollArea* scrollArea = new QScrollArea();
-    scrollArea->setMinimumHeight(140);
+    scrollArea->setObjectName(UI::PanelObjectNames::PanelScrollArea);
+    scrollArea->setMinimumHeight(UI::Layout::ListMinHeight);
     scrollArea->setWidgetResizable(true);
-    scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scrollArea->setFrameShape(QFrame::NoFrame);
-    scrollArea->setStyleSheet("QScrollArea { " + UI::PanelStyles::contentBox() + " }");
 
     QWidget* channelsWidget = new QWidget();
     channelsWidget->setStyleSheet("background: transparent;");
     QHBoxLayout* channelsHLayout = new QHBoxLayout(channelsWidget);
-    channelsHLayout->setSpacing(UI::Layout::PanelSpacing);
-    channelsHLayout->setContentsMargins(UI::Layout::PanelMargin, UI::Layout::PanelMargin, UI::Layout::PanelMargin, UI::Layout::PanelMargin);
+    channelsHLayout->setSpacing(8);
+    channelsHLayout->setContentsMargins(8, 8, 8, 8);
 
     m_channelsLayout = new QHBoxLayout();
-    m_channelsLayout->setSpacing(UI::Layout::PanelSpacing);
+    m_channelsLayout->setSpacing(8);
 
-    addChannel("Desktop Audio");
     addChannel("Microphone");
+    addChannel("Desktop Audio");
 
-    QFrame* separator = new QFrame();
-    separator->setFrameShape(QFrame::VLine);
-    separator->setStyleSheet("background: #414868;");
-    separator->setLineWidth(2);
-    m_channelsLayout->addWidget(separator);
-
-    m_masterStrip = new AudioChannelStrip("Master");
-    m_masterStrip->setStyleSheet("background: #24283b; border: 1px solid #414868; border-radius: 6px;");
+    m_masterStrip = new AudioChannelStrip("MASTER");
+    m_masterStrip->setStyleSheet(
+        QString("%1 QLabel#%2 { font-weight: 800; }")
+            .arg(UI::PanelStyles::contentBox())
+            .arg(UI::PanelObjectNames::PanelListItemLabel)
+    );
     connect(m_masterStrip, &AudioChannelStrip::volumeChanged,
             this, &AudioMixerPanel::masterVolumeChanged);
     connect(m_masterStrip, &AudioChannelStrip::muteToggled,
@@ -218,19 +222,23 @@ void AudioMixerPanel::setupUI() {
     mainLayout->addWidget(scrollArea, 1);
 
     QHBoxLayout* bottomLayout = new QHBoxLayout();
+    bottomLayout->setSpacing(UI::Layout::ControlSpacing);
+    bottomLayout->setContentsMargins(0, UI::Layout::PanelSpacing, 0, 0);
+
     m_monitoringCheckbox = new QCheckBox("Monitor Audio");
     m_monitoringCheckbox->setToolTip("Enable audio monitoring through speakers");
+    connect(m_monitoringCheckbox, &QCheckBox::toggled, this, &AudioMixerPanel::monitoringToggled);
     bottomLayout->addWidget(m_monitoringCheckbox);
 
     bottomLayout->addStretch();
 
     m_configButton = new QPushButton(this);
     m_configButton->setIcon(AppIcons::settings());
-    m_configButton->setIconSize(QSize(20, 20));
-    m_configButton->setText(" Configuration");
+    m_configButton->setIconSize(QSize(16, 16));
+    m_configButton->setText("Configuration");
     m_configButton->setToolTip("Audio settings");
-    m_configButton->setMinimumHeight(36);
-    m_configButton->setStyleSheet(UI::PanelStyles::dockButton());
+    m_configButton->setMinimumHeight(28);
+    m_configButton->setStyleSheet("QPushButton { padding: 6px 10px; border-radius: 7px; font-weight: 600; }");
     connect(m_configButton, &QPushButton::clicked, this, &AudioMixerPanel::onConfigurationClicked);
     bottomLayout->addWidget(m_configButton);
 

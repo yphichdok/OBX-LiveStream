@@ -4,6 +4,7 @@
 #include <QString>
 #include <QImage>
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <memory>
 #include <thread>
 #include <mutex>
@@ -14,6 +15,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
+#include <libavutil/audio_fifo.h>
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 }
@@ -31,10 +33,15 @@ class Recorder : public QObject {
 
 public:
     enum class Codec {
-        H264,           // H.264/AVC
-        H265,           // H.265/HEVC
-        H264_VIDEOTOOLBOX,  // H.264 with VideoToolbox (macOS)
-        H265_VIDEOTOOLBOX   // H.265 with VideoToolbox (macOS)
+        H264,               // H.264 (hardware-first, fallback libx264)
+        H265,               // H.265/HEVC (hardware-first, fallback libx265)
+        AV1,                // AV1 (VideoToolbox on M3+, else SVT-AV1)
+        H264_VIDEOTOOLBOX,  // H.264 VideoToolbox only (legacy)
+        H265_VIDEOTOOLBOX,  // H.265 VideoToolbox only (legacy)
+        H264_SOFTWARE,      // H.264 libx264 only
+        H265_SOFTWARE,      // H.265 libx265 only
+        AV1_SVT,            // AV1 SVT-AV1 only (legacy)
+        PRORES_422          // ProRes 422 HQ (Apple pro format)
     };
 
     struct Settings {
@@ -42,13 +49,14 @@ public:
         int width = 1920;
         int height = 1080;
         int fps = 30;
-        int videoBitrate = 5000000;  // 5 Mbps
+        int videoBitrate = 10000000; // 10 Mbps default for high quality
         Codec codec = Codec::H264;
         
         int audioSampleRate = 48000;
         int audioChannels = 2;
         int audioBitrate = 256000;   // 256 kbps broadcast default
         QString audioInputDeviceId;  // Microphone device ID; empty means "default"
+        int actualAudioInputRate = 0;  // If set, input audio is at this rate (e.g. device-native 44100); recorder resamples to audioSampleRate
     };
 
     explicit Recorder(QObject* parent = nullptr);
@@ -105,6 +113,7 @@ private:
     Settings m_settings;
     qint64 m_duration = 0;
     qint64 m_startTime = 0;
+    QElapsedTimer m_recordClock;
     
     // FFmpeg contexts
     AVFormatContext* m_formatCtx = nullptr;
@@ -113,13 +122,22 @@ private:
     AVStream* m_videoStream = nullptr;
     AVStream* m_audioStream = nullptr;
     SwsContext* m_swsCtx = nullptr;
+    int m_swsSrcW = 0;
+    int m_swsSrcH = 0;
+    int m_swsDstW = 0;
+    int m_swsDstH = 0;
     SwrContext* m_swrCtx = nullptr;
     AVFrame* m_videoFrame = nullptr;
     AVFrame* m_audioFrame = nullptr;
+    AVAudioFifo* m_audioFifo = nullptr;
     
     qint64 m_videoFrameCount = 0;
     qint64 m_submittedFrameCount = 0;
     qint64 m_audioSampleCount = 0;
+
+    // Timestamp normalization
+    qint64 m_firstVideoPts = -1;
+    qint64 m_firstAudioPts = -1;
     
     // Initialization
     bool initFFmpeg();
@@ -138,11 +156,18 @@ private:
         qint64 pts;
     };
     
+    struct AudioFrame {
+        QByteArray data;
+        int samples;
+        qint64 pts;
+    };
+    
     std::thread m_encodingThread;
     std::atomic<bool> m_stopThread{false};
     std::mutex m_queueMutex;
     std::condition_variable m_queueCond;
     std::queue<VideoFrame> m_videoQueue;
+    std::queue<AudioFrame> m_audioQueue;
     std::mutex m_writeMutex;
 
     // Cleanup

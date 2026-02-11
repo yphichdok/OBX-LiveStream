@@ -179,6 +179,9 @@ public:
      */
     QList<LowerThirdItem*> getAllItems() const { return m_items; }
 
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 signals:
     void lowerThirdPlayed(const QString& id);
     void lowerThirdStopped(const QString& id);
@@ -199,6 +202,7 @@ private:
     QList<LowerThirdItem*> m_items;
     LowerThirdItem* m_currentItem = nullptr;
     QString m_activeItemId;
+    QString m_hoveredItemId;
     int m_nextItemId = 1;
     
     // Buttons
@@ -207,6 +211,7 @@ private:
     
     void setupUI();
     void refreshList();
+    void updateRowVisualStates();
     void createDefaultItems();
     LowerThirdItem* findItem(const QString& id);
 };

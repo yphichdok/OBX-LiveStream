@@ -44,18 +44,18 @@ public:
     static QList<DeviceInfo> getAvailableDevices();
 
     /**
-     * @brief Start capturing from specified device
+     * @brief Start capturing from specified device (Q_INVOKABLE for cross-thread call)
      * @param deviceId Device identifier
      * @param sampleRate Sample rate (default 48000 Hz)
      * @param channels Number of channels (1=mono, 2=stereo)
      * @return true if started successfully
      */
-    bool start(const QString& deviceId, int sampleRate = 48000, int channels = 2);
+    Q_INVOKABLE bool start(const QString& deviceId, int sampleRate = 48000, int channels = 2);
 
     /**
-     * @brief Stop capturing
+     * @brief Stop capturing (Q_INVOKABLE for cross-thread call)
      */
-    void stop();
+    Q_INVOKABLE void stop();
 
     /**
      * @brief Set volume (0-100)
@@ -70,9 +70,9 @@ public:
     bool isMuted() const { return m_muted; }
     
     /**
-     * @brief Feed external audio data into the filter chain and volume control
+     * @brief Feed external audio data into the filter chain and volume control (Q_INVOKABLE for cross-thread call)
      */
-    void pushAudioData(const QByteArray& data, int sampleCount);
+    Q_INVOKABLE void pushAudioData(const QByteArray& data, int sampleCount);
 
     /**
      * @brief Add an audio filter to the chain

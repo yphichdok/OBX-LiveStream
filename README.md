@@ -189,10 +189,17 @@ Enable auto-switching in Settings or via the toolbar button:
 
 ### Keyboard Shortcuts
 
+- `Cmd/Ctrl + R` - Start/Stop Recording
+- `Cmd/Ctrl + L` - Go Live / End Stream
+- `T` - Transition Preview to Program
+- `Cmd/Ctrl + 1-9` - Select scene 1-9 for preview
+- `Cmd/Ctrl + D` - Duplicate (in Scenes/Sources panels)
+- `Cmd/Ctrl + C` / `Cmd/Ctrl + V` - Copy/Paste
+- `Cmd/Ctrl + ↑/↓` - Move source up/down
+- `Cmd/Ctrl + Shift + R` - Reset dock layout
 - `Cmd/Ctrl + ,` - Open Settings
+- `F1` - Keyboard shortcuts help
 - `Cmd/Ctrl + Q` - Quit
-- `Cmd/Ctrl + R` - Start/Stop Recording (TODO)
-- `Cmd/Ctrl + 1-9` - Switch to scene 1-9 (TODO)
 
 ## Current Implementation Status
 

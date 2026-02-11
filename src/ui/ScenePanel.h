@@ -59,6 +59,8 @@ private slots:
     void onRemoveScene();
     void onRenameScene();
     void onDuplicateScene();
+    void onCopy();
+    void onPaste();
     void onMoveUp();
     void onMoveDown();
     void onContextMenu(const QPoint& pos);

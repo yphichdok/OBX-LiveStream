@@ -56,23 +56,27 @@
         return;
     }
     
-    CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+    // Retain for hardware path
+    CFRetain(imageBuffer);
     
+    Core::ScreenCapture* capturePtr = _capture;
+    
+    // Fallback for UI/CPU consumers (still needed for now)
+    CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
     size_t width = CVPixelBufferGetWidth(imageBuffer);
     size_t height = CVPixelBufferGetHeight(imageBuffer);
     size_t bytesPerRow = CVPixelBufferGetBytesPerRow(imageBuffer);
     void* baseAddress = CVPixelBufferGetBaseAddress(imageBuffer);
     
-    // Create QImage from pixel buffer (BGRA format)
     QImage frame((uchar*)baseAddress, width, height, bytesPerRow, QImage::Format_ARGB32);
-    QImage frameCopy = frame.copy(); // Deep copy before unlocking
-    
+    QImage frameCopy = frame.copy();
     CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
     
-    // Emit frame on main thread
-    Core::ScreenCapture* capturePtr = _capture;
-    QMetaObject::invokeMethod(capturePtr, [capturePtr, frameCopy]() {
+    // Emit both signals
+    QMetaObject::invokeMethod(capturePtr, [capturePtr, frameCopy, imageBuffer]() {
         emit capturePtr->frameReady(frameCopy);
+        emit capturePtr->hardwareFrameReady((void*)imageBuffer);
+        CFRelease(imageBuffer); // Release after signal emission
     }, Qt::QueuedConnection);
 }
 
@@ -235,6 +239,9 @@ public:
             config.minimumFrameInterval = CMTimeMake(1, fps);
             config.pixelFormat = kCVPixelFormatType_32BGRA;
             config.showsCursor = YES;
+            config.capturesAudio = YES;
+            config.sampleRate = 48000;
+            config.channelCount = 2;
             if (!region.isEmpty()) {
                 config.sourceRect = CGRectMake(region.x(), region.y(), region.width(), region.height());
             }
@@ -244,6 +251,9 @@ public:
             
             NSError* outputError = nil;
             [stream addStreamOutput:delegate type:SCStreamOutputTypeScreen sampleHandlerQueue:delegate.captureQueue error:&outputError];
+            if (!outputError) {
+                [stream addStreamOutput:delegate type:SCStreamOutputTypeAudio sampleHandlerQueue:delegate.captureQueue error:&outputError];
+            }
             if (outputError) {
                 qWarning() << "Failed to add stream output:" << QString::fromNSString(outputError.localizedDescription);
                 if (callback) callback(false);

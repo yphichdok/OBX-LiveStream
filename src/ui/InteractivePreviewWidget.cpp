@@ -1,4 +1,5 @@
 #include "InteractivePreviewWidget.h"
+#include "AppStyle.h"
 #include <QPainter>
 #include <QDebug>
 #include <QMenu>
@@ -28,6 +29,19 @@ void InteractivePreviewWidget::setScene(std::shared_ptr<Core::Scene> scene) {
     m_scene = scene;
     m_selectedSource = nullptr;
     update();
+}
+
+void InteractivePreviewWidget::setSelectedSourceId(const QString& sourceId) {
+    if (!m_scene || sourceId.isEmpty()) {
+        m_selectedSource = nullptr;
+        update();
+        return;
+    }
+    auto source = m_scene->getSource(sourceId);
+    if (source != m_selectedSource) {
+        m_selectedSource = source;
+        update();
+    }
 }
 
 void InteractivePreviewWidget::paintGL() {
@@ -209,6 +223,10 @@ void InteractivePreviewWidget::contextMenuEvent(QContextMenuEvent* event) {
     QString currentShape = source->data("frameShape").toString();
     if (currentShape.isEmpty()) currentShape = "rectangle";
     int currentRadius = source->data("frameCornerRadius").toInt();
+    float currentZoom = source->data("zoom").toFloat();
+    if (currentZoom < 0.01f) currentZoom = 1.0f;
+    int zoomPercent = qRound(currentZoom * 100.0f);
+    zoomPercent = qBound(50, zoomPercent, 200);
     
     QMenu menu(this);
     menu.setTitle("Frame");
@@ -252,8 +270,29 @@ void InteractivePreviewWidget::contextMenuEvent(QContextMenuEvent* event) {
     connect(radiusSlider, &QSlider::valueChanged, radiusLabel, [radiusLabel](int v) {
         radiusLabel->setText(QString("Corner radius: %1 px").arg(v));
     });
+    connect(radiusSlider, &QSlider::valueChanged, this, [this, source](int v) {
+        source->setData("frameCornerRadius", v);
+        emit previewRefreshRequested();
+    });
     radiusLayout->addWidget(radiusLabel);
     radiusLayout->addWidget(radiusSlider);
+    
+    // Zoom in/out slider below corner radius
+    QLabel* zoomLabel = new QLabel(QString("Zoom: %1%").arg(zoomPercent));
+    zoomLabel->setStyleSheet("color: #ccc;");
+    QSlider* zoomSlider = new QSlider(Qt::Horizontal);
+    zoomSlider->setRange(50, 200);
+    zoomSlider->setValue(zoomPercent);
+    zoomSlider->setMinimumWidth(180);
+    connect(zoomSlider, &QSlider::valueChanged, zoomLabel, [zoomLabel](int v) {
+        zoomLabel->setText(QString("Zoom: %1%").arg(v));
+    });
+    connect(zoomSlider, &QSlider::valueChanged, this, [this, source](int v) {
+        source->setData("zoom", v / 100.0f);
+        emit previewRefreshRequested();
+    });
+    radiusLayout->addWidget(zoomLabel);
+    radiusLayout->addWidget(zoomSlider);
     
     QWidgetAction* radiusAction = new QWidgetAction(&menu);
     radiusAction->setDefaultWidget(radiusPanel);
@@ -285,6 +324,7 @@ void InteractivePreviewWidget::contextMenuEvent(QContextMenuEvent* event) {
     if (source->data("frameShape").toString() == "rounded") {
         source->setData("frameCornerRadius", radiusSlider->value());
     }
+    source->setData("zoom", zoomSlider->value() / 100.0f);
     
     update();
     PreviewWidget::contextMenuEvent(event);
@@ -428,7 +468,8 @@ void InteractivePreviewWidget::drawSelection() {
     QRect bounds = sourceToWidget(m_selectedSource->bounds());
     
     // Draw selection border
-    painter.setPen(QPen(QColor(0, 255, 0), SELECTION_BORDER, Qt::SolidLine));
+    UI::ThemeColors colors = UI::StyleManager::currentColors();
+    painter.setPen(QPen(QColor(colors.accent), SELECTION_BORDER, Qt::SolidLine));
     painter.setBrush(Qt::NoBrush);
     painter.drawRect(bounds);
     
@@ -446,8 +487,8 @@ void InteractivePreviewWidget::drawSelection() {
     textRect.moveTopLeft(bounds.topLeft() - QPoint(0, textRect.height() + 4));
     textRect.adjust(-4, -2, 4, 2);
     
-    painter.fillRect(textRect, QColor(0, 255, 0, 200));
-    painter.setPen(Qt::black);
+    painter.fillRect(textRect, QColor(colors.accent)); // Solid accent color
+    painter.setPen(QColor(colors.bg)); // Contrast color (usually dark if accent is light)
     painter.drawText(textRect, Qt::AlignCenter, label);
 }
 
@@ -459,8 +500,9 @@ void InteractivePreviewWidget::drawResizeHandles() {
     QPainter painter(this);
     QRect bounds = sourceToWidget(m_selectedSource->bounds());
     
+    UI::ThemeColors colors = UI::StyleManager::currentColors();
     painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(0, 255, 0));
+    painter.setBrush(QColor(colors.accent));
     
     // Corner handles
     painter.drawRect(getHandleRect(HandleType::TopLeft));

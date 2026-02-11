@@ -78,7 +78,7 @@ private:
     
     // Composite methods
     QImage compositeCPU(class CaptureManager* captureManager = nullptr);
-    QImage compositeGPU();
+    QImage compositeGPU(class CaptureManager* captureManager = nullptr);
     
     void initializeGL();
     void cleanupGL();

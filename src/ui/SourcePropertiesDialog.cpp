@@ -1,6 +1,7 @@
 #include "SourcePropertiesDialog.h"
 #include "../core/VideoCapture.h"
 #include "../core/ScreenCapture.h"
+#include <QSet>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -12,9 +13,26 @@
 
 namespace UI {
 
-SourcePropertiesDialog::SourcePropertiesDialog(std::shared_ptr<Core::Source> source, QWidget* parent)
+static QString makeUniqueSourceName(const QString& base, const QList<std::shared_ptr<Core::Source>>& sources, const QString& excludeSourceId = QString()) {
+    QSet<QString> names;
+    for (const auto& s : sources) {
+        if (s->id() != excludeSourceId)
+            names.insert(s->name().trimmed());
+    }
+    QString candidate = base.trimmed();
+    if (candidate.isEmpty()) candidate = "Source";
+    if (!names.contains(candidate)) return candidate;
+    for (int n = 2; n < 1000; ++n) {
+        QString next = candidate + " " + QString::number(n);
+        if (!names.contains(next)) return next;
+    }
+    return candidate + " 999";
+}
+
+SourcePropertiesDialog::SourcePropertiesDialog(std::shared_ptr<Core::Source> source, std::shared_ptr<Core::Scene> scene, QWidget* parent)
     : QDialog(parent)
     , m_source(source)
+    , m_scene(scene)
 {
     setWindowTitle("Source Properties: " + m_source->name());
     setMinimumSize(500, 600);
@@ -75,7 +93,7 @@ void SourcePropertiesDialog::setupUI() {
         
         m_monoCheckbox = new QCheckBox("Mono Color (Grayscale)");
         specializedLayout->addRow("", m_monoCheckbox);
-        connect(m_monoCheckbox, &QCheckBox::stateChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
+        connect(m_monoCheckbox, &QCheckBox::checkStateChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
         
         createSpecSlider("Grind (Grain):", &m_grindSlider, &m_grindValLabel, 0, 100);
         
@@ -122,11 +140,13 @@ QGroupBox* SourcePropertiesDialog::createGeneralGroup() {
         case Core::SourceType::VideoCapture: typeName = "📹 Camera"; break;
         case Core::SourceType::ScreenCapture: typeName = "🖥️ Screen Capture"; break;
         case Core::SourceType::Image: typeName = "🖼️ Image"; break;
+        case Core::SourceType::Media: typeName = "🎬 Media (Video)"; break;
         case Core::SourceType::Text: typeName = "📝 Text"; break;
         case Core::SourceType::Color: typeName = "🎨 Color"; break;
     }
     QLabel* typeLabel = new QLabel(typeName);
-    typeLabel->setStyleSheet("QLabel { color: #565f89; font-style: italic; }");
+    typeLabel->setObjectName("sourceTypeLabel");
+    typeLabel->setStyleSheet("QLabel#sourceTypeLabel { font-style: italic; font-weight: 600; }");
     layout->addRow("Type:", typeLabel);
     
     return group;
@@ -395,15 +415,29 @@ QGroupBox* SourcePropertiesDialog::createSourceSpecificGroup() {
             
             form->addRow("Frame Rate:", fpsCombo);
             
+            // Flip Vertical: ON = fix upside-down (default for MacBook). OFF = undo if camera already correct.
+            QCheckBox* flipCheck = new QCheckBox("Flip Vertical (fix upside-down camera)");
+            bool flipVal = m_source->data("flipVertical").toBool();
+            if (!m_source->data("flipVertical").isValid()) {
+                flipVal = true;  // default ON for MacBook cameras
+                m_source->setData("flipVertical", true);
+            }
+            flipCheck->setChecked(flipVal);
+            flipCheck->setToolTip("ON = fix upside-down (default). Turn OFF if your camera appears inverted.");
+            connect(flipCheck, &QCheckBox::toggled, this, [this](bool checked) {
+                m_source->setData("flipVertical", checked);
+            });
+            form->addRow("", flipCheck);
+            
             // Current status info
             QLabel* infoLabel = new QLabel(QString("Current: %1 x %2 @ %3 fps")
                 .arg(width).arg(height).arg(currentFps));
-            infoLabel->setStyleSheet("QLabel { color: #565f89; font-style: italic; padding-top: 8px; }");
+            infoLabel->setStyleSheet("QLabel { color: #7aa2f7; font-style: italic; padding-top: 8px; font-weight: 600; }");
             form->addRow("", infoLabel);
             
             // Note about applying changes
             QLabel* noteLabel = new QLabel("💡 Note: Click 'Apply' to restart capture with new settings");
-            noteLabel->setStyleSheet("QLabel { color: #e0af68; padding: 8px; background: #24283b; border: 1px solid #414868; border-radius: 6px; }");
+            noteLabel->setObjectName("settingsNote");
             noteLabel->setWordWrap(true);
             layout->addWidget(noteLabel);
             
@@ -499,6 +533,33 @@ QGroupBox* SourcePropertiesDialog::createSourceSpecificGroup() {
             pathLayout->addWidget(browseBtn);
             
             form->addRow("Image File:", pathLayout);
+            layout->addLayout(form);
+            break;
+        }
+
+        case Core::SourceType::Media: {
+            QFormLayout* form = new QFormLayout();
+
+            QString mediaPath = m_source->data("mediaPath").toString();
+            QLineEdit* pathEdit = new QLineEdit(mediaPath);
+            pathEdit->setReadOnly(true);
+
+            QPushButton* browseBtn = new QPushButton("Browse...");
+            connect(browseBtn, &QPushButton::clicked, this, [this, pathEdit]() {
+                QString path = QFileDialog::getOpenFileName(this, "Select Video File",
+                    QString(), "Video Files (*.mp4 *.mov *.webm *.avi *.mkv);;All Files (*)");
+                if (!path.isEmpty()) {
+                    pathEdit->setText(path);
+                    m_source->setData("mediaPath", path);
+                    emit propertiesChanged(m_source->id());
+                }
+            });
+
+            QHBoxLayout* pathLayout = new QHBoxLayout();
+            pathLayout->addWidget(pathEdit);
+            pathLayout->addWidget(browseBtn);
+
+            form->addRow("Video File:", pathLayout);
             layout->addLayout(form);
             break;
         }
@@ -614,6 +675,34 @@ QGroupBox* SourcePropertiesDialog::createFiltersGroup() {
     connect(m_skinSmoothSlider, &QSlider::valueChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
     connect(m_gammaSlider, &QSlider::valueChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
 
+    // Quality / 4K Enhance (denoise + sharpening + low light)
+    QGroupBox* qualityGroup = new QGroupBox("Quality / 4K Enhance");
+    QFormLayout* qualityLayout = new QFormLayout();
+    m_qualityStrengthSlider = new QSlider(Qt::Horizontal);
+    m_qualityStrengthSlider->setRange(0, 100);
+    m_qualityStrengthSlider->setToolTip("Sharpening and denoising for a crisp 4K look.");
+    m_qualityStrengthValLabel = new QLabel("0");
+    m_qualityStrengthValLabel->setMinimumWidth(30);
+    QHBoxLayout* qualityStrengthLayout = new QHBoxLayout();
+    qualityStrengthLayout->addWidget(m_qualityStrengthSlider);
+    qualityStrengthLayout->addWidget(m_qualityStrengthValLabel);
+    qualityLayout->addRow("Strength (sharpness + denoise):", qualityStrengthLayout);
+
+    m_qualityLowLightSlider = new QSlider(Qt::Horizontal);
+    m_qualityLowLightSlider->setRange(0, 100);
+    m_qualityLowLightSlider->setToolTip("Extra denoise and brightness lift for low-light video.");
+    m_qualityLowLightValLabel = new QLabel("0");
+    m_qualityLowLightValLabel->setMinimumWidth(30);
+    QHBoxLayout* qualityLowLightLayout = new QHBoxLayout();
+    qualityLowLightLayout->addWidget(m_qualityLowLightSlider);
+    qualityLowLightLayout->addWidget(m_qualityLowLightValLabel);
+    qualityLayout->addRow("Low light boost:", qualityLowLightLayout);
+
+    qualityGroup->setLayout(qualityLayout);
+    mainLayout->addWidget(qualityGroup);
+    connect(m_qualityStrengthSlider, &QSlider::valueChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
+    connect(m_qualityLowLightSlider, &QSlider::valueChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
+
     // Reset button
     QPushButton* resetBtn = new QPushButton("Restore Filter Defaults");
     connect(resetBtn, &QPushButton::clicked, this, [this]() {
@@ -623,6 +712,8 @@ QGroupBox* SourcePropertiesDialog::createFiltersGroup() {
         m_saturationSlider->setValue(0);
         m_exposureSlider->setValue(0);
         m_gammaSlider->setValue(100);
+        if (m_qualityStrengthSlider) m_qualityStrengthSlider->setValue(0);
+        if (m_qualityLowLightSlider) m_qualityLowLightSlider->setValue(0);
     });
     mainLayout->addWidget(resetBtn);
 
@@ -640,9 +731,13 @@ void SourcePropertiesDialog::onFilterSliderChanged() {
     if (m_pinkValLabel) m_pinkValLabel->setText(QString::number(m_pinkSlider->value()));
     if (m_cineValLabel) m_cineValLabel->setText(QString::number(m_cineSlider->value()));
     if (m_grindValLabel) m_grindValLabel->setText(QString::number(m_grindSlider->value()));
+    if (m_qualityStrengthValLabel) m_qualityStrengthValLabel->setText(QString::number(m_qualityStrengthSlider ? m_qualityStrengthSlider->value() : 0));
+    if (m_qualityLowLightValLabel) m_qualityLowLightValLabel->setText(QString::number(m_qualityLowLightSlider ? m_qualityLowLightSlider->value() : 0));
 
     if (m_skinSmoothSlider) {
-        emit filtersChanged(m_source->id(), 
+        int qStrength = m_qualityStrengthSlider ? m_qualityStrengthSlider->value() : 0;
+        int qLowLight = m_qualityLowLightSlider ? m_qualityLowLightSlider->value() : 0;
+        emit filtersChanged(m_source->id(),
             m_skinSmoothSlider->value(),
             m_brightnessSlider->value(),
             m_contrastSlider->value(),
@@ -652,7 +747,9 @@ void SourcePropertiesDialog::onFilterSliderChanged() {
             m_pinkSlider->value(),
             m_cineSlider->value(),
             m_monoCheckbox->isChecked(),
-            m_grindSlider->value());
+            m_grindSlider->value(),
+            qStrength,
+            qLowLight);
     }
 }
 
@@ -687,16 +784,20 @@ void SourcePropertiesDialog::loadValues() {
         m_cineSlider->setValue(m_source->data("cinematic").toInt());
         m_monoCheckbox->setChecked(m_source->data("monoColor").toBool());
         m_grindSlider->setValue(m_source->data("grind").toInt());
-        
+        if (m_qualityStrengthSlider) m_qualityStrengthSlider->setValue(m_source->data("qualityStrength").toInt());
+        if (m_qualityLowLightSlider) m_qualityLowLightSlider->setValue(m_source->data("qualityLowLight").toInt());
+
         onFilterSliderChanged(); // Update labels
     }
 }
 
 void SourcePropertiesDialog::applyChanges() {
-    // Apply general settings
+    // Apply general settings (ensure unique name)
     QString newName = m_nameEdit->text().trimmed();
-    if (!newName.isEmpty() && newName != m_source->name())
-        m_source->setName(newName);
+    if (!newName.isEmpty() && newName != m_source->name()) {
+        QString uniqueName = m_scene ? makeUniqueSourceName(newName, m_scene->sources(), m_source->id()) : newName;
+        m_source->setName(uniqueName);
+    }
     m_source->setVisible(m_visibleCheckbox->isChecked());
     
     // Apply transform
@@ -725,8 +826,10 @@ void SourcePropertiesDialog::applyChanges() {
         m_source->setData("cinematic", m_cineSlider->value());
         m_source->setData("monoColor", m_monoCheckbox->isChecked());
         m_source->setData("grind", m_grindSlider->value());
+        if (m_qualityStrengthSlider) m_source->setData("qualityStrength", m_qualityStrengthSlider->value());
+        if (m_qualityLowLightSlider) m_source->setData("qualityLowLight", m_qualityLowLightSlider->value());
     }
-    
+
     emit propertiesChanged(m_source->id());
 }
 

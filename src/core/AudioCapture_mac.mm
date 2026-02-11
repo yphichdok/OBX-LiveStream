@@ -4,6 +4,7 @@
 #include "AudioCapture.h"
 #include "AudioFilter.h"
 #include <QDebug>
+#include <QElapsedTimer>
 #include <QTimer>
 #include <mutex>
 #include <vector>
@@ -132,12 +133,22 @@ public:
         char* src = (char*)m_renderBufferList->mBuffers[0].mData;
         if (!src) return noErr;
         std::lock_guard<std::mutex> lock(m_ringMutex);
+        if (m_ringUsed + bytes > kRingCapacity) {
+             static QElapsedTimer rateLimiter;
+             if (!rateLimiter.isValid() || rateLimiter.elapsed() > 5000) {
+                 qWarning() << "AudioCapture: Ring buffer overflow, dropping new samples to catch up";
+                 rateLimiter.start();
+             }
+             // Dropping new samples is better than corrupting old ones (which are about to be read)
+             // Ideally we should verify if reading is stalled.
+             return noErr; 
+        }
+
         for (UInt32 i = 0; i < bytes; ++i) {
-            if (m_ringUsed >= kRingCapacity) break;
             m_ringBuffer[m_ringWrite] = src[i];
             m_ringWrite = (m_ringWrite + 1) % kRingCapacity;
-            m_ringUsed++;
         }
+        m_ringUsed += bytes;
         return noErr;
     }
 
@@ -191,19 +202,27 @@ public:
         err = AudioUnitSetProperty(m_audioUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &devId, sizeof(devId));
         if (err != noErr) { cleanupUnit(); return false; }
 
+        // TN2091: Get device format from input scope of element 1
         AudioStreamBasicDescription deviceFormat = {};
         UInt32 size = sizeof(deviceFormat);
         err = AudioUnitGetProperty(m_audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &deviceFormat, &size);
         if (err != noErr) { cleanupUnit(); return false; }
 
+        // TN2091: "device sample rate must match desired" - use device's native format
+        Float64 effectiveRate = (deviceFormat.mSampleRate > 0) ? deviceFormat.mSampleRate : static_cast<Float64>(sampleRate);
+        UInt32 effectiveCh = (deviceFormat.mChannelsPerFrame > 0 && deviceFormat.mChannelsPerFrame <= 8)
+            ? deviceFormat.mChannelsPerFrame : static_cast<UInt32>(channels);
+        m_sampleRate = static_cast<int>(effectiveRate);
+        m_channels = static_cast<int>(effectiveCh);
+
         AudioStreamBasicDescription clientFormat = {};
-        clientFormat.mSampleRate = static_cast<Float64>(sampleRate);
+        clientFormat.mSampleRate = effectiveRate;
         clientFormat.mFormatID = kAudioFormatLinearPCM;
         clientFormat.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-        clientFormat.mBytesPerPacket = static_cast<UInt32>(channels * 2);
+        clientFormat.mBytesPerPacket = effectiveCh * 2;
         clientFormat.mFramesPerPacket = 1;
         clientFormat.mBytesPerFrame = clientFormat.mBytesPerPacket;
-        clientFormat.mChannelsPerFrame = static_cast<UInt32>(channels);
+        clientFormat.mChannelsPerFrame = effectiveCh;
         clientFormat.mBitsPerChannel = 16;
 
         err = AudioUnitSetProperty(m_audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &clientFormat, sizeof(clientFormat));
@@ -212,18 +231,17 @@ public:
         AURenderCallbackStruct cb = {};
         cb.inputProc = audioCaptureInputCallback;
         cb.inputProcRefCon = this;
-        // Element 1 = input element; required for input callback to be invoked (see e.g. SO 51202644)
-        err = AudioUnitSetProperty(m_audioUnit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 1, &cb, sizeof(cb));
+        err = AudioUnitSetProperty(m_audioUnit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &cb, sizeof(cb));
         if (err != noErr) { cleanupUnit(); return false; }
 
         m_ringBuffer.resize(kRingCapacity);
         m_ringWrite = m_ringRead = m_ringUsed = 0;
 
         UInt32 maxFrames = 4096;
-        UInt32 bufferSize = maxFrames * static_cast<UInt32>(channels * 2);
+        UInt32 bufferSize = maxFrames * effectiveCh * 2;
         m_renderBufferList = (AudioBufferList*)malloc(offsetof(AudioBufferList, mBuffers[1]));
         m_renderBufferList->mNumberBuffers = 1;
-        m_renderBufferList->mBuffers[0].mNumberChannels = static_cast<UInt32>(channels);
+        m_renderBufferList->mBuffers[0].mNumberChannels = effectiveCh;
         m_renderBufferList->mBuffers[0].mDataByteSize = bufferSize;
         m_renderBufferList->mBuffers[0].mData = malloc(bufferSize);
 
@@ -234,7 +252,7 @@ public:
         if (err != noErr) { cleanupUnit(); return false; }
 
         m_running = true;
-        qDebug() << "AudioCapture: CoreAudio started" << deviceId << sampleRate << "Hz" << channels << "ch";
+        qDebug() << "AudioCapture: CoreAudio started" << deviceId << m_sampleRate << "Hz" << m_channels << "ch (device format)";
         return true;
     }
 
@@ -266,19 +284,29 @@ public:
         }
     }
 
-    QByteArray captureSamples(int sampleCount, int channels) {
-        int wantBytes = sampleCount * channels * 2;
-        QByteArray out(wantBytes, 0);
+    void getEffectiveFormat(int* outSampleRate, int* outChannels) const {
+        if (outSampleRate) *outSampleRate = m_sampleRate;
+        if (outChannels) *outChannels = m_channels;
+    }
+
+    QByteArray captureAllSamples(int channels) {
         std::lock_guard<std::mutex> lock(m_ringMutex);
-        if (m_ringUsed < static_cast<size_t>(wantBytes)) {
-            return out;
-        }
+        if (m_ringUsed == 0) return QByteArray();
+
+        // Align to frame boundary
+        int bytesPerFrame = channels * 2;
+        int framesAvailable = m_ringUsed / bytesPerFrame;
+        int bytesToRead = framesAvailable * bytesPerFrame;
+
+        if (bytesToRead == 0) return QByteArray();
+
+        QByteArray out(bytesToRead, 0);
         char* dst = out.data();
-        for (int i = 0; i < wantBytes; ++i) {
+        for (int i = 0; i < bytesToRead; ++i) {
             dst[i] = m_ringBuffer[m_ringRead];
             m_ringRead = (m_ringRead + 1) % kRingCapacity;
-            m_ringUsed--;
         }
+        m_ringUsed -= bytesToRead;
         return out;
     }
 };
@@ -335,10 +363,11 @@ bool AudioCapture::start(const QString& deviceId, int sampleRate, int channels) 
         emit error("Failed to start audio capture");
         return false;
     }
+    m_impl->getEffectiveFormat(&m_sampleRate, &m_channels);
     m_isCapturing = true;
     
     const int chunkMs = 10;
-    const int samplesPerChunk = (sampleRate * chunkMs) / 1000;
+    const int samplesPerChunk = (m_sampleRate * chunkMs) / 1000;
     if (samplesPerChunk <= 0) {
         m_impl->stop();
         m_isCapturing = false;
@@ -350,15 +379,24 @@ bool AudioCapture::start(const QString& deviceId, int sampleRate, int channels) 
         m_captureTimer->deleteLater();
     }
     m_captureTimer = new QTimer(this);
-    connect(m_captureTimer, &QTimer::timeout, this, [this, samplesPerChunk]() {
+    // Poll fast enough to drain buffer (10ms is good), 
+    // but process ALL available samples to stay in sync with hardware clock.
+    connect(m_captureTimer, &QTimer::timeout, this, [this]() {
         if (!m_isCapturing) return;
-        QByteArray data = m_impl->captureSamples(samplesPerChunk, m_channels);
+
+        // Drain the ring buffer completely
+        QByteArray data = m_impl->captureAllSamples(m_channels);
+        if (data.isEmpty()) return;
+
+        int bytesPerSample = 2 * m_channels; // 16-bit stereo/mono
+        int sampleCount = data.size() / bytesPerSample;
+
         int16_t* samples = reinterpret_cast<int16_t*>(data.data());
         
-        processFilters(samples, samplesPerChunk);
+        processFilters(samples, sampleCount);
         
         float peak = 0.0f;
-        int totalSamples = samplesPerChunk * m_channels;
+        int totalSamples = sampleCount * m_channels;
         float volMultiplier = m_muted ? 0.0f : (m_volume / 100.0f);
         
         for (int i = 0; i < totalSamples; ++i) {
@@ -368,7 +406,7 @@ bool AudioCapture::start(const QString& deviceId, int sampleRate, int channels) 
         }
         
         emit levelReady(peak);
-        emit audioReady(data, samplesPerChunk);
+        emit audioReady(data, sampleCount);
     });
     m_captureTimer->start(chunkMs);
     

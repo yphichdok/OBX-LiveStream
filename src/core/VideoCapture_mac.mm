@@ -30,7 +30,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     // Create QImage from the buffer (BGRA from AVFoundation)
     // Qt Format_ARGB32 on little-endian is BGRA in memory, matching the camera buffer
     QImage frame((uchar*)baseAddress, (int)width, (int)height, (int)bytesPerRow, QImage::Format_ARGB32);
-    // Single fast copy only — no format conversion here to minimize latency and avoid blocking the capture pipeline
     QImage frameCopy = frame.copy();
     CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
     emit self.capture->frameReady(frameCopy);
@@ -242,11 +241,13 @@ bool VideoCapture::start(const QString& deviceId, int width, int height, int fps
         
         // Set frame rate
         AVCaptureConnection* connection = [m_impl->output connectionWithMediaType:AVMediaTypeVideo];
-        if (connection.isVideoMinFrameDurationSupported) {
-            connection.videoMinFrameDuration = CMTimeMake(1, fps);
-        }
-        if (connection.isVideoMaxFrameDurationSupported) {
-            connection.videoMaxFrameDuration = CMTimeMake(1, fps);
+        if (connection) {
+            if (connection.isVideoMinFrameDurationSupported) {
+                connection.videoMinFrameDuration = CMTimeMake(1, fps);
+            }
+            if (connection.isVideoMaxFrameDurationSupported) {
+                connection.videoMaxFrameDuration = CMTimeMake(1, fps);
+            }
         }
         
         [m_impl->session commitConfiguration];

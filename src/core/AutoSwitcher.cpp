@@ -150,23 +150,16 @@ void AutoSwitcher::setAvailableScenes(const QList<std::shared_ptr<Scene>>& scene
 }
 
 void AutoSwitcher::startMonitoring() {
-    // Start rule checking timer (check every 100ms)
     m_checkTimer->start(100);
-    
-    // Start inactivity timer
-    m_inactivityTimer->start(m_inactivityTimeout * 1000);
-    
-    // Start platform-specific event monitoring
+    if (m_inactivityTimeout > 0) {
+        m_inactivityTimer->start(m_inactivityTimeout * 1000);
+    }
     m_eventMonitor->start();
-    
     m_lastMousePos = m_eventMonitor->getMousePosition();
-    
-    
-    if (m_cycleEnabled) {
+    if (m_cycleEnabled && m_cycleInterval > 0) {
         m_cycleTimer->start(m_cycleInterval * 1000);
     }
-    
-    qDebug() << "AutoSwitcher: monitoring started";
+    qDebug() << "AutoSwitcher: monitoring started (inactivity:" << m_inactivityTimeout << "s, cycle:" << (m_cycleEnabled ? m_cycleInterval : 0) << "s)";
 }
 
 void AutoSwitcher::stopMonitoring() {
@@ -252,21 +245,22 @@ void AutoSwitcher::onMouseMoved() {
 }
 
 void AutoSwitcher::onMouseIdle() {
-    if (!m_enabled || m_overrideEnabled) {
+    if (!m_enabled || m_overrideEnabled || m_availableScenes.isEmpty()) {
         return;
     }
-    
-    // Find inactivity rule and trigger it
+    QString targetSceneId;
     for (const auto& rule : m_rules) {
         if (rule->isEnabled() && rule->type() == SwitchRuleType::Inactivity) {
-            QString targetSceneId = rule->targetSceneId();
-            if (targetSceneId != m_currentSceneId) {
-                emit switchToScene(targetSceneId, "Inactivity timeout");
-                emit ruleTriggered(rule->id());
-                qDebug() << "AutoSwitcher: inactivity timeout -> switch to" << targetSceneId;
-            }
+            targetSceneId = rule->targetSceneId();
             break;
         }
+    }
+    if (targetSceneId.isEmpty()) {
+        targetSceneId = m_availableScenes.first()->id();
+    }
+    if (targetSceneId != m_currentSceneId) {
+        emit switchToScene(targetSceneId, "Inactivity timeout");
+        qDebug() << "AutoSwitcher: inactivity timeout -> switch to" << targetSceneId;
     }
 }
 
@@ -289,8 +283,11 @@ void AutoSwitcher::onCycleTimeout() {
     QString nextSceneId = m_availableScenes[nextIndex]->id();
     
     if (nextSceneId != m_currentSceneId) {
+        qInfo() << "AutoSwitcher: Cycling scene from" << m_currentSceneId << "to" << nextSceneId;
         emit switchToScene(nextSceneId, "Auto cycle");
         qDebug() << "AutoSwitcher: cycle timeout -> switch to" << nextSceneId;
+    } else {
+        qDebug() << "AutoSwitcher: cycle timeout, but next scene is the same as current:" << m_currentSceneId;
     }
 }
 

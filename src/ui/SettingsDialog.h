@@ -8,6 +8,7 @@
 #include <QCheckBox>
 #include <QPushButton>
 #include "../core/Recorder.h"
+#include "../core/Streamer.h"
 #include "../core/AudioCapture.h"
 
 namespace UI {
@@ -46,6 +47,11 @@ public:
     QSize getOutputSize() const;
 
     /**
+     * @brief Get streamer settings (platform + URL) for Go Live
+     */
+    Core::Streamer::Settings getStreamerSettings() const;
+
+    /**
      * @brief Get auto-switcher enabled state
      */
     bool isAutoSwitcherEnabled() const;
@@ -56,6 +62,12 @@ public:
      */
     int getInactivityTimeout() const;
     void setInactivityTimeout(int seconds);
+
+    /**
+     * @brief Get current theme id (default, pink, light, blue, green)
+     */
+    QString getThemeId() const;
+    void setThemeId(const QString& themeId);
 
     /**
      * @brief Get auto-cycle enabled state
@@ -70,12 +82,23 @@ public:
     void setCycleInterval(int seconds);
 
     /**
+     * @brief Get show FPS in preview
+     */
+    bool getShowFPS() const;
+
+    /**
      * @brief Switch to the Audio tab (e.g. when opening from Audio dock Configuration)
      */
     void showAudioTab();
 
+    /**
+     * @brief Switch to the Streaming tab (e.g. when Go Live is clicked but URL not set)
+     */
+    void showStreamingTab();
+
 signals:
     void settingsChanged();
+    void themeChanged(const QString& themeId);
 
 private slots:
     void onAccepted();
@@ -105,6 +128,14 @@ private:
     // Recording settings
     QLineEdit* m_outputPathEdit = nullptr;
     QPushButton* m_browseButton = nullptr;
+
+    // Streaming settings
+    QComboBox* m_streamPlatformCombo = nullptr;
+    QLineEdit* m_streamServerEdit = nullptr;
+    QLineEdit* m_streamKeyEdit = nullptr;
+    QLineEdit* m_streamCustomUrlEdit = nullptr;
+    QWidget* m_streamPresetWidget = nullptr;
+    QWidget* m_streamCustomWidget = nullptr;
     
     // Auto-switcher settings
     QCheckBox* m_autoSwitchEnabledCheck = nullptr;
@@ -115,6 +146,7 @@ private:
     QSpinBox* m_cycleIntervalSpinBox = nullptr;
     
     // General settings
+    QComboBox* m_themeCombo = nullptr;
     QCheckBox* m_showFPSCheck = nullptr;
     QCheckBox* m_hardwareAccelCheck = nullptr;
     
@@ -122,9 +154,11 @@ private:
     void setupVideoTab();
     void setupAudioTab();
     void setupRecordingTab();
+    void setupStreamingTab();
     void setupAutoSwitcherTab();
     void setupGeneralTab();
-    
+    void setupHotkeysTab();
+
     void loadSettings();
     void saveSettings();
     void refreshMicDeviceList(const QString& selectDeviceId = QString());

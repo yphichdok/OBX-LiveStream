@@ -79,6 +79,16 @@ public:
      */
     void updateProgramFrame(const QImage& frame);
 
+    /**
+     * @brief Set the selected source in the preview by ID (sync selection from source list).
+     */
+    void setPreviewSelectedSourceId(const QString& sourceId);
+
+    /**
+     * @brief Show/hide FPS counter on both monitors
+     */
+    void setShowFPS(bool show);
+
 signals:
     /**
      * @brief Emitted when user clicks transition button
@@ -104,6 +114,11 @@ signals:
      * @brief Emitted when source bounds change in preview
      */
     void sourceBoundsChanged(const QString& sourceId, const QRect& bounds);
+
+    /**
+     * @brief Emitted when source visual data (zoom, corner radius) changes for real-time preview refresh
+     */
+    void previewRefreshRequested();
 
 private:
     InteractivePreviewWidget* m_previewMonitor = nullptr;

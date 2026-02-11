@@ -5,6 +5,7 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QListWidget>
+#include <QResizeEvent>
 #include <memory>
 #include "../core/Scene.h"
 
@@ -36,9 +37,12 @@ private:
     QLabel* m_nameLabel = nullptr;
     QPushButton* m_visibilityButton = nullptr;
     QPushButton* m_lockButton = nullptr;
+    bool m_adjustingNameFont = false;
     
     void setupUI();
     QString getTypeEmoji() const;
+    void adjustNameFontToFit();
+    void resizeEvent(QResizeEvent* event) override;
 };
 
 } // namespace UI

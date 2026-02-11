@@ -1,4 +1,5 @@
 #include "Recorder.h"
+#include "VideoEncoderConfig.h"
 #include <QDebug>
 #include <QFile>
 #include <QFileInfo>
@@ -14,7 +15,7 @@ Recorder::Recorder(QObject* parent)
     static bool ffmpegInitialized = false;
     if (!ffmpegInitialized) {
         qDebug() << "FFmpeg version:" << av_version_info();
-        av_log_set_level(AV_LOG_DEBUG);
+        av_log_set_level(AV_LOG_WARNING);
         ffmpegInitialized = true;
     }
 }
@@ -33,11 +34,21 @@ bool Recorder::start(const Settings& settings) {
     }
     
     m_settings = settings;
+    // ProRes requires .mov container
+    if (m_settings.codec == Codec::PRORES_422 && m_settings.outputPath.endsWith(".mp4", Qt::CaseInsensitive)) {
+        m_settings.outputPath.chop(4);
+        m_settings.outputPath += ".mov";
+    }
     
     // Validate settings
     if (m_settings.outputPath.isEmpty()) {
         emit error("Output path is empty");
         return false;
+    }
+    if (m_settings.width <= 0 || m_settings.height <= 0) {
+        qWarning() << "Recorder: invalid resolution" << m_settings.width << "x" << m_settings.height << ", using 1920x1080";
+        m_settings.width = 1920;
+        m_settings.height = 1080;
     }
     
     // Create output directory if needed
@@ -71,10 +82,15 @@ bool Recorder::start(const Settings& settings) {
     
     m_isRecording = true;
     m_startTime = QDateTime::currentMSecsSinceEpoch();
+    m_recordClock.start();
     m_duration = 0;
     m_videoFrameCount = 0;
     m_submittedFrameCount = 0;
     m_audioSampleCount = 0;
+    
+    // Reset timestamp normalization
+    m_firstVideoPts = -1;
+    m_firstAudioPts = -1;
     
     // Start encoding thread
     m_stopThread = false;
@@ -108,8 +124,68 @@ void Recorder::stop() {
         m_encodingThread.join();
     }
     
-    // Write trailer and close file
+    // Flush any encoder-delayed packets and remaining audio tail before trailer.
     if (m_formatCtx) {
+        auto writeAllPackets = [this](AVCodecContext* codecCtx, AVStream* stream) {
+            if (!codecCtx || !stream) return;
+            AVPacket* pkt = av_packet_alloc();
+            if (!pkt) return;
+            while (avcodec_receive_packet(codecCtx, pkt) >= 0) {
+                av_packet_rescale_ts(pkt, codecCtx->time_base, stream->time_base);
+                pkt->stream_index = stream->index;
+                std::lock_guard<std::mutex> writeLock(m_writeMutex);
+                av_interleaved_write_frame(m_formatCtx, pkt);
+                av_packet_unref(pkt);
+            }
+            av_packet_free(&pkt);
+        };
+
+        // Drain partial audio left in FIFO by padding to full frame size.
+        if (m_audioCodecCtx && m_audioFifo && m_audioFrame) {
+            int frameSize = m_audioCodecCtx->frame_size;
+            if (frameSize <= 0) frameSize = 1024;
+
+            while (av_audio_fifo_size(m_audioFifo) > 0) {
+                const int available = av_audio_fifo_size(m_audioFifo);
+                const int toRead = std::min(available, frameSize);
+                m_audioFrame->nb_samples = frameSize;
+                if (av_frame_get_buffer(m_audioFrame, 0) < 0) {
+                    break;
+                }
+
+                av_audio_fifo_read(m_audioFifo, reinterpret_cast<void**>(m_audioFrame->data), toRead);
+                if (toRead < frameSize) {
+                    av_samples_set_silence(
+                        m_audioFrame->data,
+                        toRead,
+                        frameSize - toRead,
+                        m_settings.audioChannels,
+                        AV_SAMPLE_FMT_FLTP
+                    );
+                }
+
+                m_audioFrame->pts = m_audioSampleCount;
+                m_audioSampleCount += frameSize;
+
+                if (avcodec_send_frame(m_audioCodecCtx, m_audioFrame) < 0) {
+                    av_frame_unref(m_audioFrame);
+                    break;
+                }
+                av_frame_unref(m_audioFrame);
+                writeAllPackets(m_audioCodecCtx, m_audioStream);
+            }
+        }
+
+        // Flush delayed packets from both encoders.
+        if (m_videoCodecCtx) {
+            avcodec_send_frame(m_videoCodecCtx, nullptr);
+            writeAllPackets(m_videoCodecCtx, m_videoStream);
+        }
+        if (m_audioCodecCtx) {
+            avcodec_send_frame(m_audioCodecCtx, nullptr);
+            writeAllPackets(m_audioCodecCtx, m_audioStream);
+        }
+
         av_write_trailer(m_formatCtx);
         avio_closep(&m_formatCtx->pb);
     }
@@ -127,70 +203,110 @@ void Recorder::addVideoFrame(const QImage& frame, qint64 timestamp) {
     if (!m_isRecording) {
         return;
     }
+    if (frame.isNull() || frame.width() <= 0 || frame.height() <= 0) {
+        return;
+    }
     
-    // Update duration
-    m_duration = timestamp - m_startTime;
-    
-    // Create copy for thread safety (QImage implicit sharing makes this fast unless detached)
-    // We force a deep copy if the image is sharing data to avoid thread issues
+    m_duration = m_recordClock.isValid() ? m_recordClock.elapsed() : 0;
     VideoFrame vFrame;
-    vFrame.image = frame.copy(); 
-    vFrame.pts = m_duration; // Use relative time as PTS
+    vFrame.image = frame.copy();
+    
+    // Normalize timestamp to start at 0
+    qint64 pts = (timestamp >= 0) ? timestamp : m_duration;
+    
+    if (m_firstVideoPts < 0) {
+        m_firstVideoPts = pts;
+    }
+    pts -= m_firstVideoPts;
+    if (pts < 0) pts = 0;
+    
+    vFrame.pts = pts; 
     
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
-        // Limit queue size to prevent OOM if encoding is too slow
         if (m_videoQueue.size() > 60) {
-            qWarning() << "Recorder: Dropping frame, encoder too slow";
-            m_videoQueue.pop(); 
+            qWarning() << "Recorder: Dropping new video frame, encoder too slow";
+            return; // Drop the NEW frame to preserve timeline continuity of existing buffer
         }
-        
-        // CFR Logic: Calculate PTS based on sequence index to ensure perfect 30fps/60fps
-        vFrame.pts = m_submittedFrameCount++ * 1000 / m_settings.fps;
         m_videoQueue.push(vFrame);
+        m_submittedFrameCount++;
     }
     
     m_queueCond.notify_one();
     
-    if (m_videoFrameCount % 30 == 0) {
+    if (m_submittedFrameCount % 30 == 0) {
         emit durationChanged(m_duration);
     }
 }
 
 void Recorder::addAudioData(const QByteArray& data, int samples, qint64 timestamp) {
-    if (!m_isRecording || !m_audioCodecCtx) {
+    if (!m_isRecording || !m_audioCodecCtx || data.isEmpty()) {
         return;
     }
-    qint64 pts = (timestamp >= 0 && m_startTime >= 0) ? (timestamp - m_startTime) : -1;
-    encodeAudioSamples(data, samples, pts);
+
+    AudioFrame aFrame;
+    aFrame.data = data;
+    aFrame.samples = samples;
+    
+    // Normalize timestamp to start at 0
+    qint64 pts = (timestamp >= 0) ? timestamp : (m_recordClock.isValid() ? m_recordClock.elapsed() : -1);
+    
+    if (m_firstAudioPts < 0) {
+        m_firstAudioPts = pts;
+    }
+    pts -= m_firstAudioPts;
+    if (pts < 0) pts = 0;
+    
+    aFrame.pts = pts;
+
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        if (m_audioQueue.size() > 200) { // Approx 2 seconds of audio at 10ms chunks
+             m_audioQueue.pop();
+        }
+        m_audioQueue.push(aFrame);
+    }
+    m_queueCond.notify_one();
 }
 
 void Recorder::processEncoding() {
     qDebug() << "Recorder: Encoding thread started";
     
     while (true) {
-        VideoFrame frame;
+        VideoFrame vFrame;
+        AudioFrame aFrame;
+        bool hasVideo = false;
+        bool hasAudio = false;
         
         {
             std::unique_lock<std::mutex> lock(m_queueMutex);
             m_queueCond.wait(lock, [this] {
-                return !m_videoQueue.empty() || m_stopThread;
+                return !m_videoQueue.empty() || !m_audioQueue.empty() || m_stopThread;
             });
             
-            if (m_stopThread && m_videoQueue.empty()) {
+            if (m_stopThread && m_videoQueue.empty() && m_audioQueue.empty()) {
                 break;
             }
             
             if (!m_videoQueue.empty()) {
-                frame = m_videoQueue.front();
+                vFrame = m_videoQueue.front();
                 m_videoQueue.pop();
-            } else {
-                continue;
+                hasVideo = true;
+            }
+            
+            if (!m_audioQueue.empty()) {
+                aFrame = m_audioQueue.front();
+                m_audioQueue.pop();
+                hasAudio = true;
             }
         }
         
-        if (m_videoCodecCtx) {
-            encodeVideoFrame(frame.image, frame.pts);
+        if (hasVideo && m_videoCodecCtx) {
+            encodeVideoFrame(vFrame.image, vFrame.pts);
+        }
+        
+        if (hasAudio && m_audioCodecCtx) {
+            encodeAudioSamples(aFrame.data, aFrame.samples, aFrame.pts);
         }
     }
     
@@ -258,21 +374,43 @@ bool Recorder::initFFmpeg() {
 
 bool Recorder::initVideoEncoder() {
     int ret;
-    // Find encoder
     const AVCodec* codec = nullptr;
-    
+
+    // Step 4: Hardware-first encoder selection with fallback chain
     switch (m_settings.codec) {
         case Codec::H264:
-            codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+            codec = VideoEncoderConfig::findBestEncoder(VideoEncoderConfig::Codec::H264);
+            if (!codec) codec = avcodec_find_encoder(AV_CODEC_ID_H264);
             break;
         case Codec::H265:
-            codec = avcodec_find_encoder(AV_CODEC_ID_HEVC);
+            codec = VideoEncoderConfig::findBestEncoder(VideoEncoderConfig::Codec::H265);
+            if (!codec) codec = avcodec_find_encoder(AV_CODEC_ID_HEVC);
+            break;
+        case Codec::AV1:
+            codec = VideoEncoderConfig::findBestEncoder(VideoEncoderConfig::Codec::AV1);
+            if (!codec) codec = avcodec_find_encoder(AV_CODEC_ID_AV1);
             break;
         case Codec::H264_VIDEOTOOLBOX:
             codec = avcodec_find_encoder_by_name("h264_videotoolbox");
             break;
         case Codec::H265_VIDEOTOOLBOX:
             codec = avcodec_find_encoder_by_name("hevc_videotoolbox");
+            break;
+        case Codec::H264_SOFTWARE:
+            codec = avcodec_find_encoder_by_name("libx264");
+            if (!codec) codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+            break;
+        case Codec::H265_SOFTWARE:
+            codec = avcodec_find_encoder_by_name("libx265");
+            if (!codec) codec = avcodec_find_encoder(AV_CODEC_ID_HEVC);
+            break;
+        case Codec::AV1_SVT:
+            codec = avcodec_find_encoder_by_name("libsvtav1");
+            if (!codec) codec = avcodec_find_encoder(AV_CODEC_ID_AV1);
+            break;
+        case Codec::PRORES_422:
+            codec = VideoEncoderConfig::findBestEncoder(VideoEncoderConfig::Codec::ProRes422);
+            if (!codec) codec = avcodec_find_encoder(AV_CODEC_ID_PRORES);
             break;
     }
     
@@ -300,39 +438,138 @@ bool Recorder::initVideoEncoder() {
     // Set codec parameters
     m_videoCodecCtx->codec_id = codec->id;
     m_videoCodecCtx->bit_rate = m_settings.videoBitrate;
-    m_videoCodecCtx->width = m_settings.width;
-    m_videoCodecCtx->height = m_settings.height;
-    m_videoCodecCtx->time_base = AVRational{1, m_settings.fps};
+    // H.264/HEVC require even dimensions
+    m_videoCodecCtx->width = m_settings.width & ~1;
+    m_videoCodecCtx->height = m_settings.height & ~1;
+    // Use millisecond precision for VFR support (1/1000) instead of 1/fps
+    // This fixes speedup/jitter issues when frames don't arrive exactly at 1/30s intervals
+    m_videoCodecCtx->time_base = AVRational{1, 1000};
     m_videoCodecCtx->framerate = AVRational{m_settings.fps, 1};
-    m_videoCodecCtx->gop_size = m_settings.fps * 2; // Keyframe every 2 seconds
-    m_videoCodecCtx->max_b_frames = 0;
-    m_videoCodecCtx->pix_fmt = AV_PIX_FMT_YUV420P;
+    // Keyframe every 2 seconds
+    m_videoCodecCtx->gop_size = m_settings.fps * 2;
+    
+    // Enable B-frames for recording to improve compression efficiency
+    // (Streaming usually disables them for lowest latency, but recording prioritizes quality/size)
+    if (m_settings.fps >= 60) {
+        m_videoCodecCtx->max_b_frames = 2;
+    } else {
+        m_videoCodecCtx->max_b_frames = 3; 
+    }
+    
+    // ProRes requires 10-bit YUV422; others use YUV420P
+    const bool isProRes = (m_settings.codec == Codec::PRORES_422) || (codec && strstr(codec->name, "prores"));
+    if (isProRes) {
+        m_videoCodecCtx->pix_fmt = AV_PIX_FMT_YUV422P10LE;
+    } else {
+        m_videoCodecCtx->pix_fmt = AV_PIX_FMT_YUV420P;
+    }
     
     if (m_formatCtx->oformat->flags & AVFMT_GLOBALHEADER) {
         m_videoCodecCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     }
+    // Keep stream and codec timebase consistent.
+    m_videoStream->time_base = m_videoCodecCtx->time_base;
     
-    // Open video codec
+    // Open video codec with encoder-specific options (hardware vs software)
+    const bool isVT = codec && (strcmp(codec->name, "h264_videotoolbox") == 0 ||
+                                 strcmp(codec->name, "hevc_videotoolbox") == 0 ||
+                                 strcmp(codec->name, "av1_videotoolbox") == 0);
+    const bool isLibx264 = codec && strcmp(codec->name, "libx264") == 0;
+    const bool isLibx265 = codec && strcmp(codec->name, "libx265") == 0;
+    const bool isSvtAv1 = codec && (strcmp(codec->name, "libsvtav1") == 0 || strcmp(codec->name, "libaom-av1") == 0);
+
     AVDictionary* options = nullptr;
-    if (m_settings.codec == Codec::H264 || m_settings.codec == Codec::H265) {
+    if (isVT) {
+        // macOS VideoToolbox:
+        // - disable "realtime" to allow B-frames and higher quality analysis
+        // - "profile" high for H.264
+        av_dict_set(&options, "profile", "high", 0);
+        
+        // Target a higher average bitrate for recording
+        QByteArray bitrateStr = QByteArray::number(m_settings.videoBitrate);
+        av_dict_set(&options, "average_bitrate", bitrateStr.constData(), 0);
+        
+        // Allow the encoder to exceed bitrate slightly for complex scenes (if supported by prop)
+    } else if (isLibx264) {
+        // x264: Use "medium" or "slow" for recording (better than "veryfast")
+        // Remove "zerolatency" to allow B-frames
         av_dict_set(&options, "preset", "medium", 0);
-        av_dict_set(&options, "tune", "none", 0);
         av_dict_set(&options, "profile", "high", 0);
-    } else if (m_settings.codec == Codec::H264_VIDEOTOOLBOX || m_settings.codec == Codec::H265_VIDEOTOOLBOX) {
-        av_dict_set(&options, "realtime", "0", 0); // Prioritize quality over latency for recording
-        av_dict_set(&options, "profile", "high", 0);
+        av_dict_set(&options, "crf", "18", 0); // Use CRF if bitrate mode allows, but we set bit_rate too
+    } else if (isLibx265) {
+        // x265: "medium" is a good balance
+        av_dict_set(&options, "preset", "medium", 0);
+        av_dict_set(&options, "profile", "main", 0);
+    } else if (isSvtAv1) {
+        // SVT-AV1: Preset 6 is good for real-time/live, 4 is better for offline but might be too slow for 4K live
+        av_dict_set(&options, "preset", "6", 0);
+        av_dict_set(&options, "tune", "0", 0);
+    } else if (m_settings.codec == Codec::PRORES_422) {
+        av_dict_set(&options, "profile", "3", 0);
     }
     
     ret = avcodec_open2(m_videoCodecCtx, codec, &options);
-    if (ret < 0) {
-        char errbuf[256];
-        av_strerror(ret, errbuf, sizeof(errbuf));
-        qWarning() << "Could not open video codec:" << codec->name << "-" << errbuf;
-        emit error(QString("Failed to open video encoder %1: %2").arg(codec->name, errbuf));
-        av_dict_free(&options);
-        return false;
-    }
     av_dict_free(&options);
+    if (ret < 0) {
+        const AVCodec* fallback = nullptr;
+        if (m_settings.codec == Codec::H264 || m_settings.codec == Codec::H264_VIDEOTOOLBOX) {
+            if (strcmp(codec->name, "h264_videotoolbox") == 0) {
+                fallback = avcodec_find_encoder_by_name("libx264");
+                if (!fallback) fallback = avcodec_find_encoder(AV_CODEC_ID_H264);
+            }
+        } else if (m_settings.codec == Codec::H265 || m_settings.codec == Codec::H265_VIDEOTOOLBOX) {
+            if (strcmp(codec->name, "hevc_videotoolbox") == 0) {
+                fallback = avcodec_find_encoder_by_name("libx265");
+                if (!fallback) fallback = avcodec_find_encoder(AV_CODEC_ID_HEVC);
+            }
+        } else if (m_settings.codec == Codec::AV1) {
+            if (strcmp(codec->name, "av1_videotoolbox") == 0) {
+                fallback = avcodec_find_encoder_by_name("libsvtav1");
+                if (!fallback) fallback = avcodec_find_encoder(AV_CODEC_ID_AV1);
+            }
+        }
+        if (fallback) {
+            char errbuf[256];
+            av_strerror(ret, errbuf, sizeof(errbuf));
+            qWarning() << "Hardware encoder failed (" << errbuf << "), falling back to" << fallback->name;
+            avcodec_free_context(&m_videoCodecCtx);
+            codec = fallback;
+            m_videoCodecCtx = avcodec_alloc_context3(codec);
+            if (m_videoCodecCtx) {
+                m_videoCodecCtx->codec_id = codec->id;
+                m_videoCodecCtx->bit_rate = m_settings.videoBitrate;
+                m_videoCodecCtx->width = m_settings.width & ~1;
+                m_videoCodecCtx->height = m_settings.height & ~1;
+                m_videoCodecCtx->time_base = AVRational{1, m_settings.fps};
+                m_videoCodecCtx->framerate = AVRational{m_settings.fps, 1};
+                m_videoCodecCtx->gop_size = m_settings.fps * 2;
+                m_videoCodecCtx->max_b_frames = 2; // Enable B-frames in fallback too
+                m_videoCodecCtx->pix_fmt = AV_PIX_FMT_YUV420P;
+                if (m_formatCtx->oformat->flags & AVFMT_GLOBALHEADER)
+                    m_videoCodecCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+                m_videoStream->time_base = m_videoCodecCtx->time_base;
+                AVDictionary* opts2 = nullptr;
+                if (strcmp(fallback->name, "libx264") == 0) {
+                    av_dict_set(&opts2, "preset", "medium", 0);
+                    av_dict_set(&opts2, "profile", "high", 0);
+                } else if (strcmp(fallback->name, "libx265") == 0) {
+                    av_dict_set(&opts2, "preset", "medium", 0);
+                } else if (strcmp(fallback->name, "libsvtav1") == 0 || strcmp(fallback->name, "libaom-av1") == 0) {
+                    av_dict_set(&opts2, "preset", "6", 0);
+                }
+                ret = avcodec_open2(m_videoCodecCtx, codec, &opts2);
+                av_dict_free(&opts2);
+            }
+        }
+        if (ret < 0) {
+            char errbuf[256];
+            av_strerror(ret, errbuf, sizeof(errbuf));
+            QString encoderName = (codec ? codec->name : "?");
+            qWarning() << "Could not open video codec:" << encoderName << "-" << errbuf;
+            emit error(QString("Failed to open video encoder (%1): %2").arg(encoderName, errbuf));
+            return false;
+        }
+    }
     
     // Copy parameters to stream
     if (avcodec_parameters_from_context(m_videoStream->codecpar, m_videoCodecCtx) < 0) {
@@ -340,7 +577,7 @@ bool Recorder::initVideoEncoder() {
         return false;
     }
 
-    qDebug() << "Video encoder initialized:" << codec->name;
+    qDebug() << "Video encoder initialized:" << m_videoCodecCtx->codec->name;
     
     return true;
 }
@@ -387,6 +624,8 @@ bool Recorder::initAudioEncoder() {
     if (m_formatCtx->oformat->flags & AVFMT_GLOBALHEADER) {
         m_audioCodecCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     }
+    // Keep stream and codec timebase consistent.
+    m_audioStream->time_base = AVRational{1, m_audioCodecCtx->sample_rate};
     
     // Open audio codec
     ret = avcodec_open2(m_audioCodecCtx, codec, nullptr);
@@ -405,6 +644,9 @@ bool Recorder::initAudioEncoder() {
     }
 
     // Resampler: capture is S16 interleaved, encoder expects FLTP
+    // If actualAudioInputRate differs (e.g. mic uses device-native 44100), resample to encoder rate
+    int inRate = (m_settings.actualAudioInputRate > 0 && m_settings.actualAudioInputRate != m_settings.audioSampleRate)
+        ? m_settings.actualAudioInputRate : m_settings.audioSampleRate;
     AVChannelLayout out_layout;
     AVChannelLayout in_layout;
     if (m_settings.audioChannels == 2) {
@@ -416,7 +658,7 @@ bool Recorder::initAudioEncoder() {
     }
     int ret_swr = swr_alloc_set_opts2(&m_swrCtx,
                                       &out_layout, AV_SAMPLE_FMT_FLTP, m_settings.audioSampleRate,
-                                      &in_layout,   AV_SAMPLE_FMT_S16,  m_settings.audioSampleRate,
+                                      &in_layout,   AV_SAMPLE_FMT_S16,  inRate,
                                       0, nullptr);
     if (ret_swr < 0 || !m_swrCtx || swr_init(m_swrCtx) < 0) {
         qWarning() << "Could not init audio resampler";
@@ -433,6 +675,13 @@ bool Recorder::initAudioEncoder() {
     m_audioFrame->ch_layout = m_audioCodecCtx->ch_layout;
     m_audioFrame->sample_rate = m_audioCodecCtx->sample_rate;
     
+    // Create FIFO
+    m_audioFifo = av_audio_fifo_alloc(AV_SAMPLE_FMT_FLTP, m_settings.audioChannels, 1024 * 32);
+    if (!m_audioFifo) {
+        qWarning() << "Could not allocate audio FIFO";
+        return false;
+    }
+    
     qDebug() << "Audio encoder initialized:" << codec->name;
     
     return true;
@@ -440,8 +689,18 @@ bool Recorder::initAudioEncoder() {
 
 bool Recorder::encodeVideoFrame(const QImage& img, qint64 pts) {
     if (!m_videoCodecCtx || !m_videoStream) return false;
+    if (img.isNull() || img.width() <= 0 || img.height() <= 0) return false;
     
-    // 1. Convert QImage (ARGB/BGRA) to YUV420P
+    // Ensure image is in a format we can convert (ARGB32 = BGRA on little-endian)
+    QImage formatImg = img;
+    if (formatImg.format() != QImage::Format_ARGB32 && formatImg.format() != QImage::Format_RGB32) {
+        formatImg = formatImg.convertToFormat(QImage::Format_ARGB32);
+        if (formatImg.isNull()) {
+            qWarning() << "Recorder: Failed to convert image format";
+            return false;
+        }
+    }
+    
     // Allocate frame if needed
     if (!m_videoFrame) {
         m_videoFrame = av_frame_alloc();
@@ -451,28 +710,40 @@ bool Recorder::encodeVideoFrame(const QImage& img, qint64 pts) {
         av_frame_get_buffer(m_videoFrame, 32);
     }
     
-    // Prepare sws context if needed
-    // QImage::Format_ARGB32 is usually BGRA on little endian
-    if (!m_swsCtx) {
+    // Recreate sws context when dimensions change
+    const int dstW = m_videoCodecCtx->width;
+    const int dstH = m_videoCodecCtx->height;
+    if (!m_swsCtx || m_swsSrcW != formatImg.width() || m_swsSrcH != formatImg.height() ||
+        m_swsDstW != dstW || m_swsDstH != dstH) {
+        if (m_swsCtx) {
+            sws_freeContext(m_swsCtx);
+            m_swsCtx = nullptr;
+        }
         m_swsCtx = sws_getContext(
-            img.width(), img.height(), AV_PIX_FMT_BGRA,
-            m_videoCodecCtx->width, m_videoCodecCtx->height, m_videoCodecCtx->pix_fmt,
-            SWS_BICUBIC, nullptr, nullptr, nullptr
+            formatImg.width(), formatImg.height(), AV_PIX_FMT_BGRA,
+            dstW, dstH, m_videoCodecCtx->pix_fmt,
+            SWS_BICUBIC, nullptr, nullptr, nullptr // Bicubic is faster than Lanczos
         );
+        m_swsSrcW = formatImg.width();
+        m_swsSrcH = formatImg.height();
+        m_swsDstW = dstW;
+        m_swsDstH = dstH;
+        if (!m_swsCtx) {
+            qWarning() << "Recorder: Failed to create swscale context";
+            return false;
+        }
     }
     
-    // Perform conversion
-    // QImage data is packed [B, G, R, A] typically
-    const uint8_t* srcSlice[] = { img.constBits() };
-    int srcStride[] = { (int)img.bytesPerLine() };
+    // Perform conversion (QImage ARGB32 = BGRA in memory on little-endian)
+    const uint8_t* srcSlice[] = { formatImg.constBits() };
+    const int srcStride[] = { static_cast<int>(formatImg.bytesPerLine()) };
     
-    sws_scale(m_swsCtx, srcSlice, srcStride, 0, img.height(),
+    sws_scale(m_swsCtx, srcSlice, srcStride, 0, formatImg.height(),
               m_videoFrame->data, m_videoFrame->linesize);
     
-    // Set PTS (rescale from ms to stream timebase)
-    // 1000 ms base -> stream timebase
+    // Set PTS in codec timebase (encoder input domain).
     if (pts >= 0) {
-        m_videoFrame->pts = av_rescale_q(pts, {1, 1000}, m_videoStream->time_base);
+        m_videoFrame->pts = av_rescale_q(pts, {1, 1000}, m_videoCodecCtx->time_base);
     } else {
         m_videoFrame->pts = AV_NOPTS_VALUE;
     }
@@ -513,59 +784,61 @@ bool Recorder::encodeVideoFrame(const QImage& img, qint64 pts) {
 }
 
 bool Recorder::encodeAudioSamples(const QByteArray& data, int samples, qint64 pts) {
-    if (!m_audioCodecCtx || !m_audioStream || !m_swrCtx || !m_audioFrame || data.isEmpty() || samples <= 0) {
+    if (!m_audioCodecCtx || !m_audioStream || !m_swrCtx || !m_audioFrame || !m_audioFifo || data.isEmpty() || samples <= 0) {
         return true;
     }
-    const uint8_t* in[] = { reinterpret_cast<const uint8_t*>(data.constData()) };
-    int in_samples = samples;
-    int out_samples = swr_get_out_samples(m_swrCtx, in_samples);
-    if (out_samples <= 0) {
-        return true;
-    }
-    m_audioFrame->nb_samples = out_samples;
-    if (av_frame_get_buffer(m_audioFrame, 0) < 0) {
-        qWarning() << "Could not get audio frame buffer";
-        return false;
-    }
-    int converted = swr_convert(m_swrCtx,
-                                m_audioFrame->data, out_samples,
-                                in, in_samples);
-    if (converted <= 0) {
-        av_frame_unref(m_audioFrame);
-        return converted == 0;
-    }
-    if (converted != out_samples) {
-        m_audioFrame->nb_samples = converted;
-    }
-    m_audioFrame->pts = pts >= 0 ? av_rescale_q(pts, AVRational{1, 1000}, m_audioStream->time_base) : AV_NOPTS_VALUE;
 
-    int ret = avcodec_send_frame(m_audioCodecCtx, m_audioFrame);
-    av_frame_unref(m_audioFrame);
-    if (ret < 0) {
-        qWarning() << "Error sending audio frame to encoder:" << ret;
-        return false;
+    // 1. Convert to FLTP
+    const uint8_t* in[] = { reinterpret_cast<const uint8_t*>(data.constData()) };
+    int out_samples = swr_get_out_samples(m_swrCtx, samples);
+    
+    // Use a temporary buffer for resampled data
+    uint8_t** tmp_data = nullptr;
+    av_samples_alloc_array_and_samples(&tmp_data, nullptr, m_settings.audioChannels, out_samples, AV_SAMPLE_FMT_FLTP, 0);
+    
+    int converted = swr_convert(m_swrCtx, tmp_data, out_samples, in, samples);
+    if (converted > 0) {
+        // Write to FIFO
+        av_audio_fifo_write(m_audioFifo, (void**)tmp_data, converted);
     }
-    AVPacket* pkt = av_packet_alloc();
-    while (true) {
-        ret = avcodec_receive_packet(m_audioCodecCtx, pkt);
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+    av_freep(&tmp_data[0]);
+    av_freep(&tmp_data);
+
+    // 2. Pull from FIFO in blocks of m_audioCodecCtx->frame_size (usually 1024)
+    int frame_size = m_audioCodecCtx->frame_size;
+    if (frame_size <= 0) frame_size = 1024;
+
+    while (av_audio_fifo_size(m_audioFifo) >= frame_size) {
+        m_audioFrame->nb_samples = frame_size;
+        if (av_frame_get_buffer(m_audioFrame, 0) < 0) break;
+        
+        av_audio_fifo_read(m_audioFifo, (void**)m_audioFrame->data, frame_size);
+        
+        // Audio frame PTS is in codec timebase; for AAC this is sample-based.
+        m_audioFrame->pts = m_audioSampleCount;
+        m_audioSampleCount += frame_size;
+
+        int ret = avcodec_send_frame(m_audioCodecCtx, m_audioFrame);
+        av_frame_unref(m_audioFrame);
+        
+        if (ret < 0) {
+            qWarning() << "Error sending audio frame to encoder:" << ret;
             break;
         }
-        if (ret < 0) {
-            qWarning() << "Error encoding audio:" << ret;
-            av_packet_free(&pkt);
-            return false;
+
+        AVPacket* pkt = av_packet_alloc();
+        while (avcodec_receive_packet(m_audioCodecCtx, pkt) >= 0) {
+            av_packet_rescale_ts(pkt, m_audioCodecCtx->time_base, m_audioStream->time_base);
+            pkt->stream_index = m_audioStream->index;
+            {
+                std::lock_guard<std::mutex> writeLock(m_writeMutex);
+                av_interleaved_write_frame(m_formatCtx, pkt);
+            }
+            av_packet_unref(pkt);
         }
-        av_packet_rescale_ts(pkt, m_audioCodecCtx->time_base, m_audioStream->time_base);
-        pkt->stream_index = m_audioStream->index;
-        {
-            std::lock_guard<std::mutex> writeLock(m_writeMutex);
-            av_interleaved_write_frame(m_formatCtx, pkt);
-        }
-        av_packet_unref(pkt);
-        m_audioSampleCount += pkt->duration;
+        av_packet_free(&pkt);
     }
-    av_packet_free(&pkt);
+    
     return true;
 }
 
@@ -573,6 +846,12 @@ void Recorder::cleanup() {
     if (m_swsCtx) {
         sws_freeContext(m_swsCtx);
         m_swsCtx = nullptr;
+        m_swsSrcW = m_swsSrcH = m_swsDstW = m_swsDstH = 0;
+    }
+    
+    if (m_audioFifo) {
+        av_audio_fifo_free(m_audioFifo);
+        m_audioFifo = nullptr;
     }
     
     if (m_swrCtx) {

@@ -199,4 +199,29 @@ void PanFilter::process(int16_t* samples, int sampleCount, int channels, int sam
     }
 }
 
+//=============================================================================
+// DuckingFilter
+//=============================================================================
+void DuckingFilter::process(int16_t* samples, int sampleCount, int channels, int sampleRate) {
+    if (!m_enabled) return;
+
+    float targetGain = (m_triggerLevel > m_threshold) ? m_reduction : 1.0f;
+    
+    // Calculate smoothing coefficients
+    float attackCoef = std::exp(-1.0f / (sampleRate * m_attack / 1000.0f));
+    float releaseCoef = std::exp(-1.0f / (sampleRate * m_release / 1000.0f));
+    
+    int total = sampleCount * channels;
+    for (int i = 0; i < total; ++i) {
+        // Apply per-sample smoothing for ultra-smooth transitions
+        if (targetGain < m_currentGain) {
+            m_currentGain = attackCoef * m_currentGain + (1.0f - attackCoef) * targetGain;
+        } else {
+            m_currentGain = releaseCoef * m_currentGain + (1.0f - releaseCoef) * targetGain;
+        }
+        
+        samples[i] = static_cast<int16_t>(std::clamp(samples[i] * m_currentGain, -32768.0f, 32767.0f));
+    }
+}
+
 } // namespace Core

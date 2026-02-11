@@ -5,6 +5,8 @@
 #include <QTimer>
 #include <QPoint>
 #include <QList>
+#include <QMap>
+#include <QVariant>
 #include <memory>
 #include "Scene.h"
 

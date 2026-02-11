@@ -1,5 +1,7 @@
 #include "SourceListWidget.h"
 #include "AppIcons.h"
+#include "AppStyle.h"
+#include <QFontMetrics>
 
 namespace UI {
 
@@ -11,34 +13,24 @@ SourceListItemWidget::SourceListItemWidget(std::shared_ptr<Core::Source> source,
 }
 
 void SourceListItemWidget::setupUI() {
-    setFixedHeight(36);
+    setMinimumHeight(Layout::PanelListItemHeight);
     QHBoxLayout* layout = new QHBoxLayout(this);
-    layout->setContentsMargins(6, 0, 6, 0);
-    layout->setSpacing(6);
+    layout->setContentsMargins(Layout::ListItemPadding, Layout::ListItemPadding / 2, Layout::ListItemPadding, Layout::ListItemPadding / 2);
+    layout->setSpacing(Layout::ListItemSpacing);
     layout->setAlignment(Qt::AlignVCenter);
 
     m_nameLabel = new QLabel(getTypeEmoji() + " " + m_source->name());
-    m_nameLabel->setStyleSheet("QLabel { padding: 0 4px; }");
+    m_nameLabel->setObjectName(PanelObjectNames::PanelListItemLabel);
     m_nameLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     layout->addWidget(m_nameLabel, 1);
 
     m_visibilityButton = new QPushButton();
+    m_visibilityButton->setObjectName(PanelObjectNames::PanelListItemIconBtn);
     m_visibilityButton->setIcon(m_source->isVisible() ? AppIcons::eye() : AppIcons::eyeOff());
     m_visibilityButton->setIconSize(QSize(18, 18));
-    m_visibilityButton->setFixedSize(28, 28);
+    m_visibilityButton->setFixedSize(30, 30);
     m_visibilityButton->setFlat(true);
     m_visibilityButton->setToolTip(m_source->isVisible() ? "Hide source" : "Show source");
-    m_visibilityButton->setStyleSheet(
-        "QPushButton { "
-        "  border: none; "
-        "  background: transparent; "
-        "  font-size: 16px; "
-        "} "
-        "QPushButton:hover { "
-        "  background-color: rgba(255, 255, 255, 0.1); "
-        "  border-radius: 4px; "
-        "}"
-    );
     connect(m_visibilityButton, &QPushButton::clicked, this, [this]() {
         bool newState = !m_source->isVisible();
         m_source->setVisible(newState);
@@ -48,22 +40,12 @@ void SourceListItemWidget::setupUI() {
     layout->addWidget(m_visibilityButton);
     
     m_lockButton = new QPushButton();
+    m_lockButton->setObjectName(PanelObjectNames::PanelListItemIconBtn);
     m_lockButton->setIcon(m_source->isLocked() ? AppIcons::lock() : AppIcons::unlock());
     m_lockButton->setIconSize(QSize(18, 18));
-    m_lockButton->setFixedSize(28, 28);
+    m_lockButton->setFixedSize(30, 30);
     m_lockButton->setFlat(true);
     m_lockButton->setToolTip(m_source->isLocked() ? "Unlock source" : "Lock source");
-    m_lockButton->setStyleSheet(
-        "QPushButton { "
-        "  border: none; "
-        "  background: transparent; "
-        "  font-size: 16px; "
-        "} "
-        "QPushButton:hover { "
-        "  background-color: rgba(255, 255, 255, 0.1); "
-        "  border-radius: 4px; "
-        "}"
-    );
     connect(m_lockButton, &QPushButton::clicked, this, [this]() {
         bool newState = !m_source->isLocked();
         m_source->setLocked(newState);
@@ -71,12 +53,15 @@ void SourceListItemWidget::setupUI() {
         updateDisplay();
     });
     layout->addWidget(m_lockButton);
+
+    adjustNameFontToFit();
 }
 
 void SourceListItemWidget::updateDisplay() {
     // Update name label
     QString displayName = getTypeEmoji() + " " + m_source->name();
     m_nameLabel->setText(displayName);
+    adjustNameFontToFit();
     
     m_visibilityButton->setIcon(m_source->isVisible() ? AppIcons::eye() : AppIcons::eyeOff());
     m_visibilityButton->setToolTip(m_source->isVisible() ? "Hide source" : "Show source");
@@ -85,11 +70,12 @@ void SourceListItemWidget::updateDisplay() {
     m_lockButton->setIcon(m_source->isLocked() ? AppIcons::lock() : AppIcons::unlock());
     m_lockButton->setToolTip(m_source->isLocked() ? "Unlock source" : "Lock source");
     
-    // Update styling based on state
+    // Update styling based on state (muted = theme textMuted; else use global theme)
     if (!m_source->isVisible()) {
-        m_nameLabel->setStyleSheet("QLabel { color: #888; padding: 2px; }");
+        QString mutedColor = UI::StyleManager::currentColors().textMuted;
+        m_nameLabel->setStyleSheet(QString("QLabel#panelListItemLabel { color: %1; }").arg(mutedColor));
     } else {
-        m_nameLabel->setStyleSheet("QLabel { padding: 2px; }");
+        m_nameLabel->setStyleSheet(QString());
     }
     
     if (m_source->isLocked()) {
@@ -103,11 +89,54 @@ void SourceListItemWidget::updateDisplay() {
     }
 }
 
+void SourceListItemWidget::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    adjustNameFontToFit();
+}
+
+void SourceListItemWidget::adjustNameFontToFit() {
+    if (!m_nameLabel || !m_source || m_adjustingNameFont) {
+        return;
+    }
+    m_adjustingNameFont = true;
+
+    const QString displayName = getTypeEmoji() + " " + m_source->name();
+    if (displayName.isEmpty()) {
+        return;
+    }
+
+    QFont font = m_nameLabel->font();
+    int startPx = 14;
+    const int minPx = 9;
+
+    // Keep room for eye/lock icon buttons and paddings.
+    int availableWidth = width() - 92;
+    availableWidth = qMax(40, availableWidth);
+
+    int targetPx = minPx;
+    for (int px = startPx; px >= minPx; --px) {
+        font.setPixelSize(px);
+        QFontMetrics fm(font);
+        if (fm.horizontalAdvance(displayName) <= availableWidth) {
+            targetPx = px;
+            break;
+        }
+    }
+
+    const int currentPx = m_nameLabel->font().pixelSize() > 0 ? m_nameLabel->font().pixelSize() : startPx;
+    if (currentPx != targetPx) {
+        font.setPixelSize(targetPx);
+        m_nameLabel->setFont(font);
+    }
+    m_adjustingNameFont = false;
+}
+
 QString SourceListItemWidget::getTypeEmoji() const {
     switch (m_source->type()) {
         case Core::SourceType::VideoCapture: return "📹";
         case Core::SourceType::ScreenCapture: return "🖥️";
         case Core::SourceType::Image: return "🖼️";
+        case Core::SourceType::Media: return "🎬";
         case Core::SourceType::Text: return "📝";
         case Core::SourceType::Color: return "🎨";
         default: return "";

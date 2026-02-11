@@ -6,11 +6,12 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QComboBox>
+#include <QCheckBox>
 #include <QFileDialog>
 #include <QTextEdit>
 #include <QGroupBox>
 #include <memory>
-#include "../core/Scene.h"
+#include "../core/Source.h"
 
 namespace UI {
 
@@ -155,6 +156,29 @@ private:
     void setupUI();
     void chooseFont();
     void chooseColor();
+};
+
+/**
+ * @brief Media (video file) source configuration dialog
+ */
+class MediaSourceConfigDialog : public QDialog {
+    Q_OBJECT
+
+public:
+    explicit MediaSourceConfigDialog(QWidget* parent = nullptr);
+
+    QString sourceName() const;
+    QString mediaPath() const;
+    bool loop() const;
+
+private:
+    QLineEdit* m_nameEdit = nullptr;
+    QLineEdit* m_pathEdit = nullptr;
+    QPushButton* m_browseButton = nullptr;
+    QCheckBox* m_loopCheck = nullptr;
+
+    void setupUI();
+    void browseMedia();
 };
 
 /**

@@ -112,6 +112,8 @@ signals:
     void masterMuteToggled(bool muted);
     /** Emitted when user clicks Configuration to open audio settings */
     void audioConfigurationRequested();
+    /** Emitted when Monitor Audio checkbox is toggled */
+    void monitoringToggled(bool enabled);
 
 private:
     QHBoxLayout* m_channelsLayout = nullptr;

@@ -28,7 +28,7 @@ class SourcePropertiesDialog : public QDialog {
     Q_OBJECT
 
 public:
-    explicit SourcePropertiesDialog(std::shared_ptr<Core::Source> source, QWidget* parent = nullptr);
+    explicit SourcePropertiesDialog(std::shared_ptr<Core::Source> source, std::shared_ptr<Core::Scene> scene = nullptr, QWidget* parent = nullptr);
     ~SourcePropertiesDialog();
 
     /**
@@ -38,10 +38,11 @@ public:
 
 signals:
     void propertiesChanged(const QString& sourceId);
-    void filtersChanged(const QString& sourceId, int skin, int b, int c, int s, int e, int g, int pink, int cine, bool mono, int grind);
+    void filtersChanged(const QString& sourceId, int skin, int b, int c, int s, int e, int g, int pink, int cine, bool mono, int grind, int qualityStrength, int qualityLowLight);
 
 private:
     std::shared_ptr<Core::Source> m_source;
+    std::shared_ptr<Core::Scene> m_scene;
     
     // General
     QLineEdit* m_nameEdit = nullptr;
@@ -98,6 +99,12 @@ private:
     QCheckBox* m_monoCheckbox = nullptr;
     QSlider* m_grindSlider = nullptr;
     QLabel* m_grindValLabel = nullptr;
+
+    // Quality / 4K Enhance
+    QSlider* m_qualityStrengthSlider = nullptr;
+    QSlider* m_qualityLowLightSlider = nullptr;
+    QLabel* m_qualityStrengthValLabel = nullptr;
+    QLabel* m_qualityLowLightValLabel = nullptr;
 };
 
 } // namespace UI

@@ -9,6 +9,7 @@
 #include <QColorDialog>
 #include <QTextEdit>
 #include <QMessageBox>
+#include <QCheckBox>
 
 namespace UI {
 
@@ -30,15 +31,15 @@ void SourceTypeDialog::setupUI() {
     
     // Title
     QLabel* titleLabel = new QLabel("Select Source Type");
-    titleLabel->setStyleSheet("font-size: 15px; font-weight: 600; color: #a9b1d6;");
+    titleLabel->setStyleSheet("font-size: 15px; font-weight: 700; color: #bb9af7; letter-spacing: 0.5px;");
     mainLayout->addWidget(titleLabel);
     
     // Source type list
     m_typeList = new QListWidget();
     m_typeList->setIconSize(QSize(32, 32));
     m_typeList->setStyleSheet(
-        "QListWidget::item { padding: 6px 8px; } "
-        "QListWidget::item:selected { background: #7aa2f7; color: #1a1b26; }"
+        "QListWidget::item { padding: 10px 12px; border-radius: 8px; margin: 2px 4px; } "
+        "QListWidget::item:selected { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #bb9af7, stop:1 #7aa2f7); color: #0f111a; }"
     );
     
     connect(m_typeList, &QListWidget::currentItemChanged, this, [this]() {
@@ -54,6 +55,8 @@ void SourceTypeDialog::setupUI() {
                   "", "Capture your screen or a specific window");
     addSourceType(Core::SourceType::Image, "Image",
                   "", "Add a static image file");
+    addSourceType(Core::SourceType::Media, "Media Source (Video)",
+                  "", "Add a video file (MP4, MOV, etc.) with optional loop");
     addSourceType(Core::SourceType::Text, "Text",
                   "", "Add custom text overlay");
     addSourceType(Core::SourceType::Color, "Color Source",
@@ -65,7 +68,7 @@ void SourceTypeDialog::setupUI() {
     m_descriptionLabel = new QLabel();
     m_descriptionLabel->setWordWrap(true);
     m_descriptionLabel->setStyleSheet(
-        "QLabel { background: #24283b; padding: 8px; border-radius: 6px; color: #a9b1d6; border: 1px solid #414868; }"
+        "QLabel { background: rgba(36, 40, 59, 0.4); padding: 12px; border-radius: 10px; color: #c0caf5; border: 1px solid rgba(65, 72, 104, 0.3); }"
     );
     mainLayout->addWidget(m_descriptionLabel);
     
@@ -133,11 +136,11 @@ void VideoCaptureConfigDialog::setupUI() {
     
     // Header
     QLabel* headerLabel = new QLabel("📹 Video Capture Device");
-    headerLabel->setStyleSheet("font-size: 16px; font-weight: 600; padding: 8px; color: #c0caf5;");
+    headerLabel->setStyleSheet("font-size: 16px; font-weight: 700; padding: 8px; color: #bb9af7;");
     mainLayout->addWidget(headerLabel);
     
     QLabel* subtitleLabel = new QLabel("Select a camera device and configure capture settings");
-    subtitleLabel->setStyleSheet("color: #565f89; padding: 0 8px 8px 8px;");
+    subtitleLabel->setStyleSheet("color: #7aa2f7; padding: 0 8px 8px 8px; font-weight: 600; font-size: 11px;");
     mainLayout->addWidget(subtitleLabel);
     
     QFormLayout* formLayout = new QFormLayout();
@@ -254,7 +257,7 @@ void VideoCaptureConfigDialog::loadDevices() {
         m_deviceCombo->setEnabled(false);
         
         QLabel* warningLabel = new QLabel("⚠️ No video capture devices found.\nPlease connect a camera and click Refresh.");
-        warningLabel->setStyleSheet("color: #f7768e; padding: 8px; background: #24283b; border: 1px solid #414868; border-radius: 6px;");
+        warningLabel->setStyleSheet("color: #f7768e; padding: 10px; background: rgba(247, 118, 142, 0.1); border: 1px solid rgba(247, 118, 142, 0.3); border-radius: 8px;");
         warningLabel->setAlignment(Qt::AlignCenter);
         
         // Insert warning after header if layout is QVBoxLayout
@@ -471,7 +474,7 @@ void ImageSourceConfigDialog::setupUI() {
     m_previewLabel = new QLabel("No image selected");
     m_previewLabel->setAlignment(Qt::AlignCenter);
     m_previewLabel->setMinimumHeight(150);
-    m_previewLabel->setStyleSheet("QLabel { background: #24283b; border: 1px solid #414868; border-radius: 6px; }");
+    m_previewLabel->setStyleSheet("QLabel { background: #0f111a; border: 1px solid #2a2d42; border-radius: 10px; }");
     m_previewLabel->setScaledContents(false);
     previewLayout->addWidget(m_previewLabel);
     
@@ -609,6 +612,89 @@ QFont TextSourceConfigDialog::font() const {
 
 QColor TextSourceConfigDialog::color() const {
     return m_selectedColor;
+}
+
+//=============================================================================
+// MediaSourceConfigDialog Implementation
+//=============================================================================
+
+MediaSourceConfigDialog::MediaSourceConfigDialog(QWidget* parent)
+    : QDialog(parent)
+{
+    setupUI();
+}
+
+void MediaSourceConfigDialog::setupUI() {
+    setWindowTitle("Add Media Source (Video)");
+    setMinimumSize(500, 200);
+
+    QVBoxLayout* mainLayout = new QVBoxLayout(this);
+
+    QLabel* headerLabel = new QLabel("Media Source (Video)");
+    headerLabel->setStyleSheet("font-size: 16px; font-weight: 700; padding: 8px; color: #bb9af7;");
+    mainLayout->addWidget(headerLabel);
+
+    QFormLayout* formLayout = new QFormLayout();
+
+    m_nameEdit = new QLineEdit("Video");
+    m_nameEdit->setPlaceholderText("Enter a name for this source");
+    formLayout->addRow("Source Name:", m_nameEdit);
+
+    QHBoxLayout* pathLayout = new QHBoxLayout();
+    m_pathEdit = new QLineEdit();
+    m_pathEdit->setReadOnly(true);
+    pathLayout->addWidget(m_pathEdit);
+
+    m_browseButton = new QPushButton("Browse...");
+    connect(m_browseButton, &QPushButton::clicked, this, &MediaSourceConfigDialog::browseMedia);
+    pathLayout->addWidget(m_browseButton);
+
+    formLayout->addRow("Video File:", pathLayout);
+
+    m_loopCheck = new QCheckBox("Loop video");
+    m_loopCheck->setChecked(true);
+    formLayout->addRow("", m_loopCheck);
+
+    mainLayout->addLayout(formLayout);
+
+    QLabel* hintLabel = new QLabel("Supported formats: MP4, MOV, WebM, AVI, MKV");
+    hintLabel->setStyleSheet("color: #565f89; font-style: italic; padding: 8px;");
+    mainLayout->addWidget(hintLabel);
+
+    QDialogButtonBox* buttonBox = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    connect(buttonBox, &QDialogButtonBox::accepted, this, [this]() {
+        if (m_pathEdit->text().isEmpty()) {
+            QMessageBox::warning(this, "No Video Selected",
+                "Please select a video file.");
+            return;
+        }
+        accept();
+    });
+    connect(buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    mainLayout->addWidget(buttonBox);
+}
+
+void MediaSourceConfigDialog::browseMedia() {
+    QString fileName = QFileDialog::getOpenFileName(this, "Select Video File",
+        QString(),
+        "Video Files (*.mp4 *.mov *.webm *.avi *.mkv *.m4v);;All Files (*)");
+
+    if (!fileName.isEmpty()) {
+        m_pathEdit->setText(fileName);
+    }
+}
+
+QString MediaSourceConfigDialog::sourceName() const {
+    return m_nameEdit->text();
+}
+
+QString MediaSourceConfigDialog::mediaPath() const {
+    return m_pathEdit->text();
+}
+
+bool MediaSourceConfigDialog::loop() const {
+    return m_loopCheck->isChecked();
 }
 
 //=============================================================================

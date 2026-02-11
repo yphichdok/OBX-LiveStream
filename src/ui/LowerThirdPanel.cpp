@@ -15,6 +15,8 @@
 #include <QTimer>
 #include <QUuid>
 #include <QDebug>
+#include <QSizePolicy>
+#include <QEvent>
 
 namespace UI {
 
@@ -250,6 +252,26 @@ static void applyTemplatePreset(LowerThirdItem* item, const QString& templateId)
         item->mainColor = Qt::white;
         item->subtitleColor = QColor("#fca5a5");
         item->useHighlight = false;
+    } else if (templateId == "premium-glow") {
+        item->position = "lower-left";
+        item->animation = "slide-left";
+        item->durationMs = 600;
+        item->paddingLeft = 50;
+        item->paddingRight = 50;
+        item->paddingTop = 25;
+        item->paddingBottom = 25;
+        item->backgroundColor = QColor("#0f172a");
+        item->backgroundOpacity = 85;
+        item->useGradient = true;
+        item->gradientColor1 = QColor("#1e293b");
+        item->gradientColor2 = QColor("#0f172a");
+        item->gradientDirection = "horizontal";
+        item->mainColor = Qt::white;
+        item->subtitleColor = QColor("#38bdf8"); // Sky blue
+        item->useHighlight = true;
+        item->highlightColor = QColor("#bb9af7"); // Purple glow
+        item->highlightThickness = 2;
+        item->highlightPosition = "all";
     } else {
         // default fallback
         item->position = "lower-left";
@@ -277,12 +299,12 @@ void LowerThirdSettingsDialog::setupUI() {
     mainLayout->setSpacing(8);
     
     QLabel* titleLabel = new QLabel("Lower Third Settings");
-    titleLabel->setStyleSheet("font-size: 15px; font-weight: 600; padding: 8px; color: #a9b1d6;");
+    titleLabel->setStyleSheet("font-size: 15px; font-weight: 700; padding: 8px; color: #bb9af7; letter-spacing: 0.5px;");
     mainLayout->addWidget(titleLabel);
     
     // Use tabs for organization
     QTabWidget* tabs = new QTabWidget();
-    tabs->setStyleSheet("QTabWidget::pane { border: 1px solid #414868; }");
+    tabs->setStyleSheet("QTabWidget::pane { border: 1px solid rgba(65, 72, 104, 0.4); background: rgba(36, 40, 59, 0.4); }");
     
     // ===== TAB 1: Content & Text =====
     QWidget* contentTab = new QWidget();
@@ -305,6 +327,7 @@ void LowerThirdSettingsDialog::setupUI() {
     m_templateCombo->addItem("Floating – Card, large radius", "floating");
     m_templateCombo->addItem("Stripe – Bold accent bar", "stripe");
     m_templateCombo->addItem("Duotone – Editorial two-tone", "duotone");
+    m_templateCombo->addItem("Premium Glow – High-end dark theme", "premium-glow");
     m_templateCombo->setToolTip("Choose a template to apply layout, position, and animation style. You can still edit details below.");
     connect(m_templateCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &LowerThirdSettingsDialog::onTemplateChanged);
     templateForm->addRow("Style:", m_templateCombo);
@@ -638,7 +661,7 @@ void LowerThirdSettingsDialog::setupUI() {
     QVBoxLayout* socialGroupLayout = new QVBoxLayout(socialGroup);
     
     QLabel* socialInfo = new QLabel("Add social media icons (e.g., Twitter, Instagram, YouTube)");
-    socialInfo->setStyleSheet("color: #565f89; font-size: 11px;");
+    socialInfo->setStyleSheet("color: #7aa2f7; font-size: 11px; font-weight: 600;");
     socialInfo->setWordWrap(true);
     socialGroupLayout->addWidget(socialInfo);
     
@@ -650,14 +673,14 @@ void LowerThirdSettingsDialog::setupUI() {
     m_addSocialBtn = new QPushButton();
     m_addSocialBtn->setIcon(AppIcons::plus());
     m_addSocialBtn->setIconSize(QSize(14, 14));
-    m_addSocialBtn->setText(" Add Icon");
+    m_addSocialBtn->setText("Add Icon");
     connect(m_addSocialBtn, &QPushButton::clicked, this, &LowerThirdSettingsDialog::onAddSocialIcon);
     socialBtnLayout->addWidget(m_addSocialBtn);
     
     m_removeSocialBtn = new QPushButton();
     m_removeSocialBtn->setIcon(AppIcons::minus());
     m_removeSocialBtn->setIconSize(QSize(14, 14));
-    m_removeSocialBtn->setText(" Remove");
+    m_removeSocialBtn->setText("Remove");
     connect(m_removeSocialBtn, &QPushButton::clicked, this, &LowerThirdSettingsDialog::onRemoveSocialIcon);
     socialBtnLayout->addWidget(m_removeSocialBtn);
     socialBtnLayout->addStretch();
@@ -971,18 +994,31 @@ void LowerThirdPanel::setupUI() {
     mainLayout->setSpacing(Layout::PanelSpacing);
     mainLayout->setContentsMargins(Layout::PanelMargin, Layout::PanelMargin, Layout::PanelMargin, Layout::PanelMargin);
 
-    // Item list (same content box and row style as Scenes / Sources)
+    // Item list (uses global theme #panelList, same layout as Scenes/Sources)
     m_itemList = new QListWidget();
-    m_itemList->setMinimumHeight(140);
-    m_itemList->setSpacing(0);
-    m_itemList->setUniformItemSizes(true);
+    m_itemList->setObjectName(PanelObjectNames::PanelList);
+    // Remove row hover/selection card background for lower-third list.
     m_itemList->setStyleSheet(
-        "QListWidget { " + PanelStyles::contentBox() + " } "
-        "QListWidget::item { " + PanelStyles::listItemBase() + " } "
-        "QListWidget::item:hover { background: #363b54; } "
-        "QListWidget::item:selected { background: #7aa2f7; color: #1a1b26; } "
-        "QListWidget::item:selected:hover { background: #7aa2f7; color: #1a1b26; }"
+        "QListWidget#panelList::item { "
+        "  margin: 0px 0px 6px 0px; padding: 0px; min-height: 56px; "
+        "  background: transparent; border: none; "
+        "} "
+        "QListWidget#panelList::item:hover { "
+        "  background: transparent; border: none; "
+        "} "
+        "QListWidget#panelList::item:selected { "
+        "  background: transparent; border: none; "
+        "} "
+        "QListWidget#panelList::item:selected:hover { "
+        "  background: transparent; border: none; "
+        "}"
     );
+    m_itemList->setMinimumHeight(Layout::ListMinHeight);
+    m_itemList->setSpacing(4);
+    m_itemList->setUniformItemSizes(true);
+    m_itemList->setMouseTracking(true);
+    m_itemList->viewport()->setMouseTracking(true);
+    m_itemList->viewport()->installEventFilter(this);
 
     // Enable drag and drop reordering
     m_itemList->setDragEnabled(true);
@@ -1005,18 +1041,28 @@ void LowerThirdPanel::setupUI() {
         }
         m_items = newOrder;
     });
+    connect(m_itemList, &QListWidget::itemEntered, this, [this](QListWidgetItem* item) {
+        m_hoveredItemId = item ? item->data(Qt::UserRole).toString() : QString();
+        updateRowVisualStates();
+    });
+    connect(m_itemList, &QListWidget::itemSelectionChanged, this, [this]() {
+        updateRowVisualStates();
+    });
     connect(m_itemList, &QListWidget::itemClicked, this, &LowerThirdPanel::onItemClicked);
     connect(m_itemList, &QListWidget::itemDoubleClicked, this, &LowerThirdPanel::onItemDoubleClicked);
     mainLayout->addWidget(m_itemList, 1);
 
-    // Button layout at bottom
+    // Button bar: same layout as Scenes/Sources panels
     QHBoxLayout* buttonLayout = new QHBoxLayout();
+    buttonLayout->setSpacing(Layout::ControlSpacing);
+    buttonLayout->setContentsMargins(0, Layout::PanelSpacing, 0, 0);
+
     m_addButton = new QPushButton(this);
     m_addButton->setIcon(AppIcons::plus());
     m_addButton->setIconSize(QSize(20, 20));
-    m_addButton->setText(" Add");
+    m_addButton->setText("Add");
     m_addButton->setToolTip("Add new lower third");
-    m_addButton->setMinimumHeight(36);
+    m_addButton->setMinimumHeight(Layout::PanelButtonBarHeight);
     m_addButton->setStyleSheet(PanelStyles::dockButton());
     connect(m_addButton, &QPushButton::clicked, this, &LowerThirdPanel::onAddItem);
     buttonLayout->addWidget(m_addButton);
@@ -1024,9 +1070,9 @@ void LowerThirdPanel::setupUI() {
     m_removeButton = new QPushButton(this);
     m_removeButton->setIcon(AppIcons::minus());
     m_removeButton->setIconSize(QSize(20, 20));
-    m_removeButton->setText(" Remove");
+    m_removeButton->setText("Remove");
     m_removeButton->setToolTip("Remove selected lower third");
-    m_removeButton->setMinimumHeight(36);
+    m_removeButton->setMinimumHeight(Layout::PanelButtonBarHeight);
     m_removeButton->setStyleSheet(PanelStyles::dockButton());
     m_removeButton->setEnabled(false);
     connect(m_removeButton, &QPushButton::clicked, this, &LowerThirdPanel::onRemoveItem);
@@ -1074,14 +1120,16 @@ void LowerThirdPanel::refreshList() {
         m_itemList->addItem(listItem);
         
         QWidget* widget = new QWidget();
-        widget->setMinimumHeight(56);
+        widget->setObjectName("ltCard");
+        widget->setStyleSheet("background: transparent;");
+        widget->setFixedHeight(Layout::PanelListItemHeightWithControls);
         QHBoxLayout* layout = new QHBoxLayout(widget);
-        layout->setContentsMargins(6, 4, 6, 4);
-        layout->setSpacing(8);
+        layout->setContentsMargins(Layout::ListItemPadding, 6, Layout::ListItemPadding, 6);
+        layout->setSpacing(10);
         layout->setAlignment(Qt::AlignVCenter);
 
-        const int kItemButtonSize = 36;
-        const int kItemIconSize = 20;
+        const int kItemButtonSize = 30;
+        const int kItemIconSize = 18;
 
         QPushButton* programToggle = new QPushButton();
         programToggle->setIcon(item->enabledForProgram ? AppIcons::circle() : AppIcons::circleOutline());
@@ -1093,18 +1141,20 @@ void LowerThirdPanel::refreshList() {
         programToggle->setStyleSheet(
             QString("QPushButton { "
             "  background: %1; color: #1a1b26; border: 1px solid %2; border-radius: 6px; "
+            "  padding: 0px; margin: 0px; "
             "} QPushButton:hover { background: %3; }")
             .arg(item->enabledForProgram ? "#f7768e" : "#414868")
             .arg(item->enabledForProgram ? "#f7768e" : "#565f89")
             .arg(item->enabledForProgram ? "#ff9db3" : "#565f89")
         );
+        programToggle->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         connect(programToggle, &QPushButton::clicked, [this, item]() {
             bool newState = !item->enabledForProgram;
             item->enabledForProgram = newState;
             onToggleProgramState(item->id, newState);
             refreshList();
         });
-        layout->addWidget(programToggle);
+        layout->addWidget(programToggle, 0, Qt::AlignVCenter);
 
         QPushButton* playButton = new QPushButton();
         playButton->setIcon(AppIcons::play());
@@ -1112,21 +1162,29 @@ void LowerThirdPanel::refreshList() {
         playButton->setFixedSize(kItemButtonSize, kItemButtonSize);
         playButton->setToolTip("Show this lower third now (Play)");
         playButton->setStyleSheet(
-            "QPushButton { background: #7aa2f7; color: #1a1b26; border: 1px solid #7aa2f7; border-radius: 6px; } "
+            "QPushButton { background: #7aa2f7; color: #1a1b26; border: 1px solid #7aa2f7; border-radius: 6px; padding: 0px; margin: 0px; } "
             "QPushButton:hover { background: #89b4fa; border-color: #89b4fa; } "
             "QPushButton:pressed { background: #6a92e0; }"
         );
+        playButton->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         connect(playButton, &QPushButton::clicked, this, [this, item]() {
             onPlayItem(item->id);
         });
-        layout->addWidget(playButton);
+        layout->addWidget(playButton, 0, Qt::AlignVCenter);
 
         // Text info
         QVBoxLayout* textLayout = new QVBoxLayout();
         textLayout->setSpacing(2);
+        textLayout->setContentsMargins(0, 0, 0, 0);
+        textLayout->setAlignment(Qt::AlignVCenter);
         
-        QLabel* nameLabel = new QLabel(QString("<b>%1</b>").arg(item->name));
-        nameLabel->setStyleSheet("color: #c0caf5;");
+        QLabel* nameLabel = new QLabel(item->name);
+        nameLabel->setObjectName("ltTitle");
+        nameLabel->setStyleSheet("font-weight: 700; font-size: 12px;");
+        nameLabel->setWordWrap(false);
+        nameLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        nameLabel->setFixedHeight(16);
+        nameLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         textLayout->addWidget(nameLabel);
         
         QString previewText = item->mainText;
@@ -1138,22 +1196,81 @@ void LowerThirdPanel::refreshList() {
         previewText += statusIndicator;
         
         QLabel* previewLabel = new QLabel(previewText);
-        previewLabel->setStyleSheet(QString("color: %1; font-size: 11px;")
-            .arg(item->enabledForProgram ? "#f7768e" : "#565f89"));
-        previewLabel->setWordWrap(true);
+        previewLabel->setObjectName("ltMeta");
+        previewLabel->setStyleSheet("font-size: 10px;");
+        previewLabel->setWordWrap(false);
+        previewLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        previewLabel->setFixedHeight(14);
+        previewLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         textLayout->addWidget(previewLabel);
-        
-        layout->addLayout(textLayout, 1);
+
+        QWidget* textContainer = new QWidget();
+        textContainer->setStyleSheet("background: transparent;");
+        textContainer->setLayout(textLayout);
+        textContainer->setMinimumHeight(kItemButtonSize);
+        textContainer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        layout->addWidget(textContainer, 1, Qt::AlignVCenter);
         
         // Duration label
         QLabel* durationLabel = new QLabel(QString("%1s").arg(item->showTimeSec, 0, 'f', 1));
-        durationLabel->setStyleSheet("color: #565f89; font-size: 11px;");
+        durationLabel->setObjectName("ltMeta");
+        durationLabel->setStyleSheet("font-size: 10px; font-weight: 600;");
         durationLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        layout->addWidget(durationLabel);
-        
-        listItem->setSizeHint(QSize(0, 56));
+        durationLabel->setFixedWidth(42);
+        layout->addWidget(durationLabel, 0, Qt::AlignRight | Qt::AlignVCenter);
+
+        listItem->setSizeHint(QSize(0, Layout::PanelListItemHeightWithControls));
         m_itemList->setItemWidget(listItem, widget);
     }
+
+    updateRowVisualStates();
+}
+
+void LowerThirdPanel::updateRowVisualStates() {
+    if (!m_itemList) return;
+
+    for (int i = 0; i < m_itemList->count(); ++i) {
+        QListWidgetItem* item = m_itemList->item(i);
+        QWidget* rowWidget = m_itemList->itemWidget(item);
+        if (!item || !rowWidget) continue;
+
+        const QString rowId = item->data(Qt::UserRole).toString();
+        const bool selected = item->isSelected();
+        const bool hovered = !selected && (rowId == m_hoveredItemId);
+
+        QString bg = "rgba(255,255,255,0.00)";
+        QString border = "rgba(255,255,255,0.00)";
+        QString titleColor = "#c0caf5";
+        QString metaColor = "#565f89";
+
+        if (selected) {
+            bg = "rgba(122,162,247,0.22)";
+            border = "rgba(122,162,247,0.70)";
+            titleColor = "#dbe7ff";
+            metaColor = "#b8c7e6";
+        } else if (hovered) {
+            bg = "rgba(122,162,247,0.12)";
+            border = "rgba(122,162,247,0.45)";
+            titleColor = "#c9d6f8";
+            metaColor = "#90a0c8";
+        }
+
+        rowWidget->setStyleSheet(QString(
+            "QWidget#ltCard { "
+            "  background: %1; border: 1px solid %2; border-radius: 8px; "
+            "} "
+            "QLabel#ltTitle { color: %3; } "
+            "QLabel#ltMeta { color: %4; }"
+        ).arg(bg, border, titleColor, metaColor));
+    }
+}
+
+bool LowerThirdPanel::eventFilter(QObject* watched, QEvent* event) {
+    if (m_itemList && watched == m_itemList->viewport() && event->type() == QEvent::Leave) {
+        m_hoveredItemId.clear();
+        updateRowVisualStates();
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void LowerThirdPanel::onAddItem() {

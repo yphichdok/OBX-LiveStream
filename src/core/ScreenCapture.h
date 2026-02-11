@@ -115,6 +115,10 @@ public:
 
 signals:
     /**
+     * @brief Emitted when a new hardware-accelerated frame is available (macOS: CVPixelBufferRef)
+     */
+    void hardwareFrameReady(void* pixelBuffer);
+    /**
      * @brief Emitted when a new frame is available
      */
     void frameReady(const QImage& frame);

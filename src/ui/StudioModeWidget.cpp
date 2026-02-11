@@ -28,16 +28,17 @@ void StudioModeWidget::setupUI() {
     
     m_previewLabel = new QLabel("PREVIEW");
     m_previewLabel->setAlignment(Qt::AlignCenter);
-    m_previewLabel->setFixedHeight(36);
+    m_previewLabel->setMinimumHeight(36);
     m_previewLabel->setStyleSheet(
         "QLabel { "
-        "  background: #24283b; "
-        "  color: #9ece6a; "
-        "  font-weight: 600; "
-        "  font-size: 12px; "
-        "  padding: 6px 8px; "
-        "  border: 1px solid #414868; "
-        "  border-radius: 6px; "
+        "  background: rgba(122, 162, 247, 0.15); "
+        "  color: #7aa2f7; "
+        "  font-weight: 800; "
+        "  font-size: 11px; "
+        "  letter-spacing: 1px; "
+        "  padding: 6px 12px; "
+        "  border: 1px solid rgba(122, 162, 247, 0.4); "
+        "  border-radius: 18px; "
         "}"
     );
     previewLayout->addWidget(m_previewLabel);
@@ -46,6 +47,10 @@ void StudioModeWidget::setupUI() {
     m_previewMonitor->setMinimumSize(480, 270);
     m_previewMonitor->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     m_previewMonitor->setInteractive(true);
+    m_previewMonitor->setObjectName("previewMonitor");
+    m_previewMonitor->setStyleSheet(
+        "#previewMonitor { border: 2px solid #7aa2f7; border-radius: 8px; background: #000; } "
+    );
     previewLayout->addWidget(m_previewMonitor, 1);
     
     // Connect interactive signals
@@ -53,6 +58,8 @@ void StudioModeWidget::setupUI() {
             this, &StudioModeWidget::sourceSelected);
     connect(m_previewMonitor, &InteractivePreviewWidget::sourceBoundsChanged,
             this, &StudioModeWidget::sourceBoundsChanged);
+    connect(m_previewMonitor, &InteractivePreviewWidget::previewRefreshRequested,
+            this, &StudioModeWidget::previewRefreshRequested);
     
     mainLayout->addLayout(previewLayout, 1);
 
@@ -61,10 +68,10 @@ void StudioModeWidget::setupUI() {
     transitionFrame->setObjectName("transitionFrame");
     transitionFrame->setStyleSheet(
         "#transitionFrame { "
-        "  background: #24283b; "
-        "  border: 1px solid #414868; "
-        "  border-radius: 12px; "
-        "  min-width: 120px; "
+        "  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(36, 40, 59, 0.6), stop:1 rgba(26, 27, 38, 0.8)); "
+        "  border: 1px solid rgba(65, 72, 104, 0.4); "
+        "  border-radius: 20px; "
+        "  min-width: 140px; "
         "}"
     );
     QVBoxLayout* controlsLayout = new QVBoxLayout(transitionFrame);
@@ -74,30 +81,29 @@ void StudioModeWidget::setupUI() {
 
     // Main transition button — primary action
     m_transitionButton = new QPushButton(this);
-    m_transitionButton->setText("▶\nGO LIVE");
-    m_transitionButton->setFixedSize(88, 88);
+    m_transitionButton->setText("▶\nTRANSITION");
+    m_transitionButton->setFixedSize(100, 100);
     m_transitionButton->setCursor(Qt::PointingHandCursor);
     m_transitionButton->setStyleSheet(
         "QPushButton { "
-        "  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-        "    stop:0 #3b4261, stop:1 #24283b); "
-        "  color: #9ece6a; "
-        "  font-weight: 700; "
-        "  font-size: 13px; "
+        "  background: qradialgradient(cx:0.5, cy:0.5, radius:1, fx:0.5, fy:0.5, "
+        "    stop:0 #3b4261, stop:1 #1a1b26); "
+        "  color: #bb9af7; "
+        "  font-weight: 800; "
+        "  font-size: 10px; "
         "  letter-spacing: 0.5px; "
+        "  padding: 6px 8px; "
         "  border: 2px solid #414868; "
-        "  border-radius: 44px; "
+        "  border-radius: 50px; "
         "} "
         "QPushButton:hover { "
-        "  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-        "    stop:0 #414868, stop:1 #363b54); "
-        "  border-color: #9ece6a; "
-        "  color: #c0caf5; "
+        "  background: #bb9af7; "
+        "  border-color: #bb9af7; "
+        "  color: #0f111a; "
         "} "
         "QPushButton:pressed { "
         "  background: #9ece6a; "
         "  color: #1a1b26; "
-        "  border-color: #9ece6a; "
         "}"
     );
     m_transitionButton->setToolTip("Transition Preview to Program (T)");
@@ -161,18 +167,19 @@ void StudioModeWidget::setupUI() {
     QVBoxLayout* programLayout = new QVBoxLayout();
     programLayout->setSpacing(8);
     
-    m_programLabel = new QLabel("PROGRAM (Live)");
+    m_programLabel = new QLabel("PROGRAM");
     m_programLabel->setAlignment(Qt::AlignCenter);
-    m_programLabel->setFixedHeight(36);
+    m_programLabel->setMinimumHeight(36);
     m_programLabel->setStyleSheet(
         "QLabel { "
-        "  background: #24283b; "
+        "  background: rgba(247, 118, 142, 0.15); "
         "  color: #f7768e; "
-        "  font-weight: 600; "
-        "  font-size: 12px; "
-        "  padding: 6px 8px; "
-        "  border: 1px solid #414868; "
-        "  border-radius: 6px; "
+        "  font-weight: 800; "
+        "  font-size: 11px; "
+        "  letter-spacing: 1px; "
+        "  padding: 6px 12px; "
+        "  border: 1px solid rgba(247, 118, 142, 0.4); "
+        "  border-radius: 18px; "
         "}"
     );
     programLayout->addWidget(m_programLabel);
@@ -180,6 +187,10 @@ void StudioModeWidget::setupUI() {
     m_programMonitor = new PreviewWidget(this);
     m_programMonitor->setMinimumSize(480, 270);
     m_programMonitor->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    m_programMonitor->setObjectName("programMonitor");
+    m_programMonitor->setStyleSheet(
+        "#programMonitor { border: 2px solid #f7768e; border-radius: 8px; background: #000; } "
+    );
     programLayout->addWidget(m_programMonitor, 1);
     
     mainLayout->addLayout(programLayout, 1);
@@ -251,6 +262,21 @@ void StudioModeWidget::setTransitionStyle(TransitionStyle style) {
     QSettings s;
     s.setValue("studio/transitionStyle", static_cast<int>(style));
     emit transitionStyleChanged(style);
+}
+
+void StudioModeWidget::setPreviewSelectedSourceId(const QString& sourceId) {
+    if (m_previewMonitor) {
+        m_previewMonitor->setSelectedSourceId(sourceId);
+    }
+}
+
+void StudioModeWidget::setShowFPS(bool show) {
+    if (m_previewMonitor) {
+        m_previewMonitor->setShowFPS(show);
+    }
+    if (m_programMonitor) {
+        m_programMonitor->setShowFPS(show);
+    }
 }
 
 } // namespace UI

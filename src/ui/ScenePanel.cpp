@@ -8,9 +8,14 @@
 #include <QMessageBox>
 #include <QMenu>
 #include <QSizePolicy>
+#include <QClipboard>
+#include <QMimeData>
+#include <QApplication>
 #include <QDebug>
 
 namespace UI {
+
+static const char kSceneClipboardMimeType[] = "application/x-obx-scene-id";
 
 ScenePanel::ScenePanel(QWidget* parent)
     : QWidget(parent)
@@ -24,23 +29,19 @@ void ScenePanel::setupUI() {
     QVBoxLayout* mainLayout = new QVBoxLayout(this);
     mainLayout->setContentsMargins(Layout::PanelMargin, Layout::PanelMargin, Layout::PanelMargin, Layout::PanelMargin);
     mainLayout->setSpacing(Layout::PanelSpacing);
-    
+
+    // List container: takes all vertical space, consistent min height
     m_sceneList = new QListWidget(this);
-    m_sceneList->setMinimumHeight(140);
+    m_sceneList->setObjectName(PanelObjectNames::PanelList);
+    m_sceneList->setMinimumHeight(Layout::ListMinHeight);
     m_sceneList->setSpacing(0);
     m_sceneList->setUniformItemSizes(true);
     m_sceneList->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
     m_sceneList->setSelectionMode(QAbstractItemView::SingleSelection);
     m_sceneList->setContextMenuPolicy(Qt::CustomContextMenu);
-    m_sceneList->setStyleSheet(
-        "QListWidget { " + PanelStyles::contentBox() + " } "
-        "QListWidget::item { " + PanelStyles::listItemBase() + " } "
-        "QListWidget::item:hover { background: #363b54; } "
-        "QListWidget::item:selected { background: #7aa2f7; color: #1a1b26; } "
-        "QListWidget::item:selected:hover { background: #7aa2f7; color: #1a1b26; }"
-    );
-    m_sceneList->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
-    
+    // Inline rename is handled by SceneListItemWidget on double-click; no list edit trigger
+    m_sceneList->setEditTriggers(QAbstractItemView::NoEditTriggers);
+
     // Enable drag and drop reordering
     m_sceneList->setDragEnabled(true);
     m_sceneList->setAcceptDrops(true);
@@ -73,26 +74,19 @@ void ScenePanel::setupUI() {
             this, &ScenePanel::onSelectionChanged);
     connect(m_sceneList, &QListWidget::customContextMenuRequested,
             this, &ScenePanel::onContextMenu);
-    connect(m_sceneList, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
-        // Handle inline rename
-        QString sceneId = item->data(Qt::UserRole).toString();
-        QString newName = item->text();
-        auto scene = getSceneById(sceneId);
-        if (scene && !newName.isEmpty() && newName != scene->name()) {
-            emit sceneRenamed(sceneId, newName);
-        }
-    });
-    mainLayout->addWidget(m_sceneList);
-    
-    // Button layout
+    mainLayout->addWidget(m_sceneList, 1);
+
+    // Button bar: fixed spacing and min height for consistency
     QHBoxLayout* buttonLayout = new QHBoxLayout();
-    
+    buttonLayout->setSpacing(Layout::ControlSpacing);
+    buttonLayout->setContentsMargins(0, Layout::PanelSpacing, 0, 0);
+
     m_addButton = new QPushButton(this);
     m_addButton->setIcon(AppIcons::plus());
     m_addButton->setIconSize(QSize(20, 20));
-    m_addButton->setText(" Add");
+    m_addButton->setText("Add");
     m_addButton->setToolTip("Add Scene");
-    m_addButton->setMinimumHeight(36);
+    m_addButton->setMinimumHeight(Layout::PanelButtonBarHeight);
     m_addButton->setStyleSheet(PanelStyles::dockButton());
     connect(m_addButton, &QPushButton::clicked, this, &ScenePanel::onAddScene);
     buttonLayout->addWidget(m_addButton);
@@ -100,15 +94,14 @@ void ScenePanel::setupUI() {
     m_removeButton = new QPushButton(this);
     m_removeButton->setIcon(AppIcons::minus());
     m_removeButton->setIconSize(QSize(20, 20));
-    m_removeButton->setText(" Remove");
+    m_removeButton->setText("Remove");
     m_removeButton->setToolTip("Remove Scene");
-    m_removeButton->setMinimumHeight(36);
+    m_removeButton->setMinimumHeight(Layout::PanelButtonBarHeight);
     m_removeButton->setStyleSheet(PanelStyles::dockButton());
     connect(m_removeButton, &QPushButton::clicked, this, &ScenePanel::onRemoveScene);
     buttonLayout->addWidget(m_removeButton);
-    
+
     buttonLayout->addStretch();
-    
     mainLayout->addLayout(buttonLayout);
     
     updateButtonStates();
@@ -139,16 +132,12 @@ void ScenePanel::refresh() {
         // Create list item
         QListWidgetItem* item = new QListWidgetItem();
         item->setData(Qt::UserRole, scene->id());
-        item->setSizeHint(QSize(0, 36));
-        item->setFlags(item->flags() | Qt::ItemIsEditable);
-        item->setText(scene->name());
-        if (scene->id() == m_activeSceneId) {
-            item->setBackground(QColor(0x36, 0x3b, 0x54));
-        }
+        item->setData(Qt::DisplayRole, QString());
+        item->setSizeHint(QSize(0, Layout::PanelListItemHeight));
         m_sceneList->addItem(item);
 
         SceneListItemWidget* itemWidget = new SceneListItemWidget(scene, m_sceneList);
-        itemWidget->setFixedHeight(36);
+        itemWidget->setFixedHeight(Layout::PanelListItemHeight);
         
         // Connect signals
         connect(itemWidget, &SceneListItemWidget::visibilityToggled, 
@@ -160,7 +149,13 @@ void ScenePanel::refresh() {
                 this, [this](const QString& sceneId, bool locked) {
             qDebug() << "Scene" << sceneId << "lock toggled:" << locked;
         });
-        
+
+        connect(itemWidget, &SceneListItemWidget::renameRequested,
+                this, [this, item](const QString& sceneId, const QString& newName) {
+            item->setData(Qt::DisplayRole, QString());
+            emit sceneRenamed(sceneId, newName);
+        });
+
         m_sceneList->setItemWidget(item, itemWidget);
     }
     
@@ -236,6 +231,28 @@ void ScenePanel::onDuplicateScene() {
     }
 }
 
+void ScenePanel::onCopy() {
+    QString sceneId = selectedSceneId();
+    if (sceneId.isEmpty()) {
+        return;
+    }
+    QMimeData* mime = new QMimeData();
+    mime->setData(kSceneClipboardMimeType, sceneId.toUtf8());
+    QApplication::clipboard()->setMimeData(mime);
+}
+
+void ScenePanel::onPaste() {
+    const QMimeData* mime = QApplication::clipboard()->mimeData();
+    if (!mime || !mime->hasFormat(kSceneClipboardMimeType)) {
+        return;
+    }
+    QString sceneId = QString::fromUtf8(mime->data(kSceneClipboardMimeType));
+    if (sceneId.isEmpty() || !getSceneById(sceneId)) {
+        return;
+    }
+    emit sceneDuplicated(sceneId);
+}
+
 void ScenePanel::onMoveUp() {
     int row = m_sceneList->currentRow();
     if (row > 0) {
@@ -281,15 +298,22 @@ void ScenePanel::onContextMenu(const QPoint& pos) {
     QAction* duplicateAction = menu.addAction("Duplicate");
     duplicateAction->setShortcut(QKeySequence("Ctrl+D"));
     connect(duplicateAction, &QAction::triggered, this, &ScenePanel::onDuplicateScene);
-    
+
     // Copy
     QAction* copyAction = menu.addAction("Copy");
     copyAction->setShortcut(QKeySequence::Copy);
-    connect(copyAction, &QAction::triggered, this, [this, sceneId]() {
-        // TODO: Implement scene copy to clipboard
-        qDebug() << "Copy scene:" << sceneId;
-    });
-    
+    connect(copyAction, &QAction::triggered, this, &ScenePanel::onCopy);
+
+    // Paste (only when clipboard has a scene that still exists)
+    const QMimeData* clipMime = QApplication::clipboard()->mimeData();
+    QString pastedId = clipMime && clipMime->hasFormat(kSceneClipboardMimeType)
+        ? QString::fromUtf8(clipMime->data(kSceneClipboardMimeType)) : QString();
+    bool canPaste = !pastedId.isEmpty() && getSceneById(pastedId);
+    QAction* pasteAction = menu.addAction("Paste");
+    pasteAction->setShortcut(QKeySequence::Paste);
+    pasteAction->setEnabled(canPaste);
+    connect(pasteAction, &QAction::triggered, this, &ScenePanel::onPaste);
+
     menu.addSeparator();
     
     // Reorder
@@ -303,27 +327,6 @@ void ScenePanel::onContextMenu(const QPoint& pos) {
     moveDownAction->setShortcut(QKeySequence("Ctrl+Down"));
     moveDownAction->setEnabled(currentRow < m_sceneList->count() - 1);
     connect(moveDownAction, &QAction::triggered, this, &ScenePanel::onMoveDown);
-    
-    menu.addSeparator();
-    
-    // Filters (placeholder for future)
-    QAction* filtersAction = menu.addAction("Filters...");
-    filtersAction->setEnabled(false);
-    filtersAction->setToolTip("Coming soon");
-    
-    // Properties
-    QAction* propertiesAction = menu.addAction("Properties");
-    connect(propertiesAction, &QAction::triggered, this, [this, scene]() {
-        if (scene) {
-            QString info = QString("Scene: %1\n\nID: %2\nSources: %3\nCanvas: %4x%5")
-                .arg(scene->name())
-                .arg(scene->id())
-                .arg(scene->sources().size())
-                .arg(scene->canvasSize().width())
-                .arg(scene->canvasSize().height());
-            QMessageBox::information(this, "Scene Properties", info);
-        }
-    });
     
     menu.addSeparator();
     

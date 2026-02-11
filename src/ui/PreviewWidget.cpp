@@ -1,3 +1,4 @@
+#define GL_SILENCE_DEPRECATION
 #include "PreviewWidget.h"
 #include "../core/SceneCompositor.h"
 #include <QPainter>
@@ -12,9 +13,9 @@ PreviewWidget::PreviewWidget(QWidget* parent)
     setMinimumSize(640, 360);
     
     m_currentFrame = QImage(1920, 1080, QImage::Format_RGB888);
-    m_currentFrame.fill(QColor(26, 27, 38)); // theme base
+    m_currentFrame.fill(QColor(15, 17, 26)); // theme base #0f111a
     QPainter painter(&m_currentFrame);
-    painter.setPen(QColor(129, 161, 247));   // theme accent
+    painter.setPen(QColor(122, 162, 247));   // theme accent #7aa2f7
     painter.setFont(QFont("Arial", 48));
     painter.drawText(m_currentFrame.rect(), Qt::AlignCenter, "Preview");
 }
@@ -64,7 +65,7 @@ void PreviewWidget::setFrameRate(int fps) {
 void PreviewWidget::initializeGL() {
     initializeOpenGLFunctions();
     
-    glClearColor(0.1f, 0.1f, 0.15f, 1.0f);
+    glClearColor(0.06f, 0.07f, 0.1f, 1.0f); // Match #0f111a
     
     // Setup shaders (simple passthrough for now)
     setupShaders();

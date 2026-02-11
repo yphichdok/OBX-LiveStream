@@ -42,6 +42,8 @@ public:
      */
     void setCaptureManager(std::shared_ptr<Core::CaptureManager> captureManager) {
         m_captureManager = captureManager;
+        if (m_currentScene && m_captureManager)
+            m_currentScene->setCaptureManager(m_captureManager.get());
     }
 
     /**
@@ -49,12 +51,17 @@ public:
      */
     void refresh();
 
+    /**
+     * @brief Set the selected source by ID (e.g. when selection comes from preview). Highlights the list item.
+     */
+    void setSelectedSourceId(const QString& sourceId);
+
 signals:
     void sourceSelected(const QString& sourceId);
     void sourceVisibilityChanged(const QString& sourceId, bool visible);
     void sourcePropertiesRequested(const QString& sourceId);
     void sourcePropertiesApplied(const QString& sourceId);
-    void filtersChanged(const QString& sourceId, int skin, int b, int c, int s, int e, int g, int pink, int cine, bool mono, int grind);
+    void filtersChanged(const QString& sourceId, int skin, int b, int c, int s, int e, int g, int pink, int cine, bool mono, int grind, int qualityStrength, int qualityLowLight);
 
 private slots:
     void onSelectionChanged();

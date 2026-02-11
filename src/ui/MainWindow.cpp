@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "AppIcons.h"
 #include "AppStyle.h"
+#include "AboutDialog.h"
 #include "PreviewWidget.h"
 #include "StudioModeWidget.h"
 #include "ScenePanel.h"
@@ -12,7 +13,9 @@
 #include "AudioPropertiesDialog.h"
 #include "../core/CaptureManager.h"
 #include "../core/VideoCapture.h"
+#include "../core/ScreenCapture.h"
 #include "../core/AudioCapture.h"
+#include "../core/Source.h"
 #include <QToolBar>
 #include <QMenuBar>
 #include <QMenu>
@@ -20,7 +23,6 @@
 #include <QStatusBar>
 #include <QMessageBox>
 #include <QCloseEvent>
-#include <QMessageBox>
 #include <QFileDialog>
 #include <QStandardPaths>
 #include <QTimer>
@@ -29,13 +31,15 @@
 #include <QSettings>
 #include <QPainter>
 #include <QDateTime>
+#include <QFileInfo>
+#include <QMetaObject>
 
 namespace UI {
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
 {
-    setWindowTitle("OBX LIVESTREAM - Studio Mode");
+    setWindowTitle("OBX LIVESTREAM — Professional Broadcast Studio");
     setMinimumSize(1400, 850);
     resize(1600, 950);
     
@@ -46,9 +50,17 @@ MainWindow::MainWindow(QWidget* parent)
     m_previewCompositor.reset(new Core::SceneCompositor());
     m_programCompositor.reset(new Core::SceneCompositor());
     m_recorder = std::make_shared<Core::Recorder>();
+    m_streamer = std::make_shared<Core::Streamer>();
     m_autoSwitcher = std::make_shared<Core::AutoSwitcher>();
     m_micCapture = std::make_shared<Core::AudioCapture>();
     m_desktopCapture = std::make_shared<Core::AudioCapture>();
+    m_audioMixer = std::make_shared<Core::AudioMixer>();  // Step 5: audio master clock
+    m_frameTiming = std::make_shared<Core::FrameTimingController>();  // Step 8: frame timing
+    // Step 2: Move audio capture to dedicated thread
+    m_audioCaptureThread = new QThread(this);
+    m_micCapture->moveToThread(m_audioCaptureThread);
+    m_desktopCapture->moveToThread(m_audioCaptureThread);
+    m_audioCaptureThread->start();
     
     // Initialize lower third managers
     m_previewLowerThirdMgr = new LowerThirdManager(this);
@@ -66,6 +78,9 @@ MainWindow::MainWindow(QWidget* parent)
     setupToolBar();
     setupDocks();
     setupStatusBar();
+
+    // Capture clean launch dock layout as reset baseline.
+    m_defaultDockState = saveState();
     
     // Set output/canvas size from settings (default 16:9 landscape)
     applyOutputSizeFromSettings();
@@ -76,12 +91,18 @@ MainWindow::MainWindow(QWidget* parent)
     // Connect signals
     connectSignals();
     
-    // Restore window geometry and dock layout
+    // Restore window geometry (dock layout is intentionally reset to default on launch).
     QSettings winSettings;
     QByteArray geom = winSettings.value("mainWindow/geometry").toByteArray();
-    QByteArray state = winSettings.value("mainWindow/state").toByteArray();
-    if (!geom.isEmpty()) restoreGeometry(geom);
-    if (!state.isEmpty()) restoreState(state);
+    if (!geom.isEmpty()) {
+        restoreGeometry(geom);
+    }
+
+    // Start maximized and always force default dock baseline.
+    QTimer::singleShot(0, this, [this]() {
+        setWindowState(windowState() | Qt::WindowMaximized);
+        onResetDockView();
+    });
 
     // Set initial scenes
     if (!m_scenes.isEmpty()) {
@@ -97,7 +118,66 @@ MainWindow::MainWindow(QWidget* parent)
         
         m_scenePanel->setActiveScene(m_programScene->id());
         m_sourcePanel->setScene(m_previewScene);
+        
+        if (m_autoSwitcher) {
+            m_autoSwitcher->setCurrentScene(m_programScene->id());
+        }
     }
+
+    // Step 1: Dedicated render thread — compositing runs off main thread
+    m_renderPipeline = std::make_shared<Core::RenderPipeline>();
+    m_renderPipeline->setCaptureManager(m_captureManager.get());
+    m_renderPipeline->setOutputSize(m_previewCompositor->outputSize());
+    m_renderPipeline->setPreviewScene(m_previewScene);
+    m_renderPipeline->setProgramScene(m_programScene);
+    m_renderPipeline->setTransitionStyle(static_cast<int>(m_studioModeWidget->transitionStyle()));
+    connect(m_renderPipeline.get(), &Core::RenderPipeline::previewFrameReady, this, [this](const QImage& frame) {
+        QImage f = frame;
+        if (!f.isNull() && m_previewLowerThirdMgr && m_previewLowerThirdMgr->isActive()) {
+            const LowerThirdItem* item = m_previewLowerThirdMgr->getCurrentItem();
+            if (item) {
+                LowerThirdRenderer renderer;
+                QImage overlay = renderer.renderLowerThird(f, item, m_previewLowerThirdMgr->getAnimationProgress());
+                if (!overlay.isNull()) f = overlay;
+            }
+        }
+        if (m_studioModeWidget) m_studioModeWidget->updatePreviewFrame(f);
+    }, Qt::QueuedConnection);
+    connect(m_renderPipeline.get(), &Core::RenderPipeline::programFrameReady, this, [this](const QImage& frame) {
+        QImage f = frame;
+        if (!f.isNull() && m_programLowerThirdMgr && m_programLowerThirdMgr->isActive()) {
+            const LowerThirdItem* item = m_programLowerThirdMgr->getCurrentItem();
+            if (item) {
+                LowerThirdRenderer renderer;
+                QImage overlay = renderer.renderLowerThird(f, item, m_programLowerThirdMgr->getAnimationProgress());
+                if (!overlay.isNull()) f = overlay;
+            }
+        }
+        if (m_studioModeWidget) m_studioModeWidget->updateProgramFrame(f);
+        // Step 5: Audio master clock; Step 8: Frame timing (no dup, no drop)
+        qint64 audioPts = (m_audioMixer && m_audioMixer->isRunning()) ? m_audioMixer->getCurrentPtsMs() : -1;
+        if (m_isRecording || m_isStreaming) {
+            if (m_frameTiming && m_frameTiming->shouldOutputVideoFrame(audioPts)) {
+                qint64 outputPts = m_frameTiming->getOutputPtsMs();
+                if (m_isRecording && m_recorder) m_recorder->addVideoFrame(f, outputPts);
+                if (m_isStreaming && m_streamer) m_streamer->addVideoFrame(f, outputPts);
+                m_frameTiming->onVideoFrameOutput();
+            }
+        }
+    }, Qt::QueuedConnection);
+    connect(m_renderPipeline.get(), &Core::RenderPipeline::programSceneChanged, this, [this](std::shared_ptr<Core::Scene> scene) {
+        m_programScene = scene;
+        m_programCompositor->setScene(m_programScene);
+        m_studioModeWidget->setProgramScene(m_programScene);
+        m_scenePanel->setActiveScene(m_programScene->id());
+        m_autoSwitcher->setCurrentScene(m_programScene->id());
+        if (m_renderPipeline) m_renderPipeline->setProgramScene(m_programScene);  // Sync pipeline state
+        m_transitionInProgress = false;
+        if (scene) m_statusLabel->setText(QString("⚡ TRANSITIONED to: %1").arg(scene->name()));
+    }, Qt::QueuedConnection);
+    connect(m_studioModeWidget, &StudioModeWidget::transitionStyleChanged, this, [this](TransitionStyle s) {
+        if (m_renderPipeline) m_renderPipeline->setTransitionStyle(static_cast<int>(s));
+    });
     
     // Apply auto-switcher settings from dialog (which loads from QSettings)
     if (m_autoSwitcher) {
@@ -117,20 +197,55 @@ MainWindow::MainWindow(QWidget* parent)
     
     // Start persistent audio capture for monitoring/meters (with broadcast-quality defaults)
     m_micCapture->ensureBroadcastDefaultFilters();
+    m_desktopCapture->ensureBroadcastDefaultFilters();
+    
+    // Setup Smart Ducking
+    m_duckingFilter = std::make_shared<Core::DuckingFilter>();
+    m_desktopCapture->addFilter(m_duckingFilter);
+    
+    // Connect Mic levels to Ducking Filter trigger
+    connect(m_micCapture.get(), &Core::AudioCapture::levelReady, this, [this](float level) {
+        if (m_duckingFilter) m_duckingFilter->setExternalTriggerLevel(level);
+    });
+
     auto recorderSettings = m_settingsDialog->getRecorderSettings();
     QString micId = recorderSettings.audioInputDeviceId.isEmpty() ? QStringLiteral("default") : recorderSettings.audioInputDeviceId;
-    m_micCapture->start(micId, recorderSettings.audioSampleRate, recorderSettings.audioChannels);
+    QMetaObject::invokeMethod(m_micCapture.get(), "start", Qt::QueuedConnection,
+        Q_ARG(QString, micId), Q_ARG(int, recorderSettings.audioSampleRate), Q_ARG(int, recorderSettings.audioChannels));
     
-    // Preview at 30 FPS for smooth but light UI (was 60 FPS — halved load)
-    QTimer* previewTimer = new QTimer(this);
-    connect(previewTimer, &QTimer::timeout, this, &MainWindow::updatePreviews);
-    QTimer::singleShot(150, this, [previewTimer]() { previewTimer->start(kPreviewIntervalMs); });
+    // Dedicated render thread (Step 1) — compositing runs off main thread
+    QTimer::singleShot(200, this, [this]() {
+        if (m_renderPipeline) m_renderPipeline->start();
+    });
+
+    m_autoSaveTimer = new QTimer(this);
+    connect(m_autoSaveTimer, &QTimer::timeout, this, &MainWindow::saveScenesToSettings);
+    m_autoSaveTimer->start(kAutoSaveIntervalMs);
 
     QShortcut* recordShortcut = new QShortcut(QKeySequence("Ctrl+R"), this);
     connect(recordShortcut, &QShortcut::activated, this, &MainWindow::onStartStopRecording);
+    QShortcut* transitionShortcut = new QShortcut(QKeySequence(Qt::Key_T), this);
+    connect(transitionShortcut, &QShortcut::activated, this, &MainWindow::onTransitionRequested);
+    QShortcut* streamShortcut = new QShortcut(QKeySequence("Ctrl+L"), this);
+    connect(streamShortcut, &QShortcut::activated, this, &MainWindow::onStartStopStreaming);
+    for (int i = 1; i <= 9; ++i) {
+        QShortcut* sceneShortcut = new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i)), this);
+        connect(sceneShortcut, &QShortcut::activated, this, [this, i]() {
+            if (i <= m_scenes.size()) {
+                onSceneSelected(m_scenes[i - 1]->id());
+            }
+        });
+    }
+    m_studioModeWidget->setShowFPS(m_settingsDialog->getShowFPS());
 }
 
-MainWindow::~MainWindow() = default;
+MainWindow::~MainWindow() {
+    if (m_renderPipeline) m_renderPipeline->stop();
+    if (m_audioCaptureThread && m_audioCaptureThread->isRunning()) {
+        m_audioCaptureThread->quit();
+        m_audioCaptureThread->wait(2000);
+    }
+}
 
 void MainWindow::setupUI() {
     // Create central studio mode widget
@@ -188,36 +303,64 @@ void MainWindow::setupMenuBar() {
     // Help menu
     QMenu* helpMenu = menuBar->addMenu("&Help");
     
-    QAction* aboutAction = helpMenu->addAction("About");
+    QAction* shortcutsAction = helpMenu->addAction("Keyboard Shortcuts");
+    shortcutsAction->setShortcut(QKeySequence(Qt::Key_F1));
+    connect(shortcutsAction, &QAction::triggered, this, [this]() {
+        QMessageBox::about(this, "Keyboard Shortcuts",
+            "Recording & Streaming\n"
+            "  Ctrl+R  Start/Stop Recording\n"
+            "  Ctrl+L  Go Live / End Stream\n\n"
+            "Studio Mode\n"
+            "  T       Transition Preview to Program\n\n"
+            "Scene Selection\n"
+            "  Ctrl+1–9  Select scene 1–9 for preview\n\n"
+            "Panels\n"
+            "  Ctrl+Shift+R  Reset dock layout\n"
+            "  Ctrl+D       Duplicate (in Scenes/Sources)\n"
+            "  Ctrl+C       Copy | Ctrl+V Paste\n"
+            "  Ctrl+↑/↓     Move source up/down\n\n"
+            "General\n"
+            "  Ctrl+,   Settings\n"
+            "  Ctrl+Q   Quit");
+    });
+    helpMenu->addSeparator();
+    QAction* aboutAction = helpMenu->addAction("About OBX LIVESTREAM");
     connect(aboutAction, &QAction::triggered, this, [this]() {
-        QMessageBox::about(this, "About OBX LIVESTREAM",
-            "OBX LIVESTREAM v1.0\n\n"
-            "A lightweight offline video recording application\n"
-            "built with Qt6 and FFmpeg.");
+        UI::AboutDialog dialog(this);
+        dialog.exec();
     });
 }
 
 void MainWindow::setupToolBar() {
     QToolBar* toolbar = addToolBar("Main Toolbar");
+    toolbar->setObjectName("mainToolbar");
     toolbar->setMovable(false);
     toolbar->setIconSize(QSize(20, 20));
     toolbar->setMinimumHeight(44);
 
     m_recordButton = new QPushButton("● Start Recording", this);
+    m_recordButton->setObjectName("recordButton");
     m_recordButton->setCheckable(true);
     m_recordButton->setMinimumSize(160, 32);
-    m_recordButton->setStyleSheet(
-        "QPushButton { padding: 6px 12px; font-weight: 600; } "
-        "QPushButton:checked { background: #f7768e; color: #1a1b26; border-color: #f7768e; }"
-    );
+    m_recordButton->setToolTip("Start or stop recording (Ctrl+R)");
     connect(m_recordButton, &QPushButton::clicked, this, &MainWindow::onStartStopRecording);
     toolbar->addWidget(m_recordButton);
+
+    m_streamButton = new QPushButton("▶ Go Live", this);
+    m_streamButton->setObjectName("streamButton");
+    m_streamButton->setCheckable(true);
+    m_streamButton->setMinimumSize(120, 32);
+    m_streamButton->setToolTip("Go live / End stream (Ctrl+L). Configure in Settings → Streaming.");
+    connect(m_streamButton, &QPushButton::clicked, this, &MainWindow::onStartStopStreaming);
+    toolbar->addWidget(m_streamButton);
 
     toolbar->addSeparator();
 
     m_autoSwitchButton = new QPushButton("Auto-Switch: OFF", this);
+    m_autoSwitchButton->setObjectName("autoSwitchButton");
     m_autoSwitchButton->setCheckable(true);
     m_autoSwitchButton->setMinimumHeight(32);
+    m_autoSwitchButton->setToolTip("Automatically switch scenes by inactivity or cycle. Configure in Settings → Auto-Switcher.");
     connect(m_autoSwitchButton, &QPushButton::toggled, this, &MainWindow::onAutoSwitcherToggled);
     toolbar->addWidget(m_autoSwitchButton);
 
@@ -226,8 +369,9 @@ void MainWindow::setupToolBar() {
     QPushButton* settingsButton = new QPushButton(this);
     settingsButton->setIcon(AppIcons::settings());
     settingsButton->setIconSize(QSize(18, 18));
-    settingsButton->setText(" Settings");
+    settingsButton->setText("Settings");
     settingsButton->setMinimumHeight(32);
+    settingsButton->setToolTip("Recording, streaming, audio, theme, and auto-switcher options");
     connect(settingsButton, &QPushButton::clicked, this, &MainWindow::onShowSettings);
     toolbar->addWidget(settingsButton);
 }
@@ -256,7 +400,7 @@ void MainWindow::setupDocks() {
     m_sourcePanel->setCaptureManager(m_captureManager);
     
     // Connect per-source filters for real-time adjustments
-    connect(m_sourcePanel, &UI::SourcePanel::filtersChanged, this, [this](const QString& sourceId, int skin, int b, int c, int s, int e, int g, int pink, int cine, bool mono, int grind) {
+    connect(m_sourcePanel, &UI::SourcePanel::filtersChanged, this, [this](const QString& sourceId, int skin, int b, int c, int s, int e, int g, int pink, int cine, bool mono, int grind, int qualityStrength, int qualityLowLight) {
         auto scene = m_sourcePanel->currentScene();
         if (!scene) return;
         auto source = scene->getSource(sourceId);
@@ -269,6 +413,7 @@ void MainWindow::setupDocks() {
         m_captureManager->setColorGrading(captureId, b, c, s);
         m_captureManager->setLighting(captureId, e, g);
         m_captureManager->setSpecialEffects(captureId, pink, cine, mono, grind);
+        m_captureManager->setQualityEnhance(captureId, qualityStrength, qualityLowLight);
     });
 
     connect(m_sourcePanel, &UI::SourcePanel::sourcePropertiesApplied, this, &MainWindow::onSourcePropertiesApplied);
@@ -284,38 +429,47 @@ void MainWindow::setupDocks() {
     splitDockWidget(m_sourceDock, m_audioDock, Qt::Horizontal);
     splitDockWidget(m_audioDock, m_lowerThirdDock, Qt::Horizontal);
 
+    // Default launch proportions:
+    // Scenes (smallest) < Sources < Audio < Lower Third (largest)
+    const int sceneW = MinWidth;
+    const int sourceW = qMin(MaxWidth, MinWidth + 80);
+    const int audioW = qMin(MaxWidth, MinWidth + 180);
+    const int lowerThirdW = qMin(MaxWidth, MinWidth + 280);
     resizeDocks({m_sceneDock, m_sourceDock, m_audioDock, m_lowerThirdDock},
-                {InitialWidth, InitialWidth, InitialWidth, InitialWidth}, Qt::Horizontal);
+                {sceneW, sourceW, audioW, lowerThirdW}, Qt::Horizontal);
 }
 
 void MainWindow::onResetDockView() {
-    using namespace UI::Dock;
-    // Remove from current position (floating or any area)
-    removeDockWidget(m_sceneDock);
-    removeDockWidget(m_sourceDock);
-    removeDockWidget(m_audioDock);
-    removeDockWidget(m_lowerThirdDock);
-    // Re-add to bottom in default order
-    addDockWidget(Qt::BottomDockWidgetArea, m_sceneDock);
-    splitDockWidget(m_sceneDock, m_sourceDock, Qt::Horizontal);
-    splitDockWidget(m_sourceDock, m_audioDock, Qt::Horizontal);
-    splitDockWidget(m_audioDock, m_lowerThirdDock, Qt::Horizontal);
-    resizeDocks({m_sceneDock, m_sourceDock, m_audioDock, m_lowerThirdDock},
-                {InitialWidth, InitialWidth, InitialWidth, InitialWidth}, Qt::Horizontal);
-    // Ensure all are visible (in case any were closed)
-    m_sceneDock->show();
-    m_sourceDock->show();
-    m_audioDock->show();
-    m_lowerThirdDock->show();
+    if (!m_sceneDock || !m_sourceDock || !m_audioDock || !m_lowerThirdDock) {
+        return;
+    }
+
+    // Match first-launch behavior: maximized + exact dock state captured at startup.
+    setWindowState(windowState() | Qt::WindowMaximized);
+    if (!m_defaultDockState.isEmpty()) {
+        restoreState(m_defaultDockState);
+    }
+
+    const QList<QDockWidget*> docks = {m_sceneDock, m_sourceDock, m_audioDock, m_lowerThirdDock};
+    for (QDockWidget* dock : docks) {
+        if (!dock) continue;
+        dock->setFloating(false);
+        dock->show();
+    }
+
+    if (m_statusLabel) {
+        m_statusLabel->setText("Dock layout reset to default");
+    }
 }
 
 void MainWindow::setupStatusBar() {
     QStatusBar* status = statusBar();
     status->setStyleSheet(""); // use global theme
-    m_statusLabel = new QLabel("Ready", this);
+    m_statusLabel = new QLabel("Ready — Add sources, press T or TRANSITION to put preview on program", this);
     status->addWidget(m_statusLabel, 1);
     m_durationLabel = new QLabel("00:00:00", this);
-    m_durationLabel->setStyleSheet("font-weight: 600; color: #a9b1d6;");
+    m_durationLabel->setObjectName("durationLabel");
+    m_durationLabel->setToolTip("Recording duration (updates while recording)");
     status->addPermanentWidget(m_durationLabel);
 }
 
@@ -324,6 +478,7 @@ static QString sourceTypeToString(Core::SourceType t) {
         case Core::SourceType::VideoCapture:  return QStringLiteral("VideoCapture");
         case Core::SourceType::ScreenCapture: return QStringLiteral("ScreenCapture");
         case Core::SourceType::Image:         return QStringLiteral("Image");
+        case Core::SourceType::Media:          return QStringLiteral("Media");
         case Core::SourceType::Text:          return QStringLiteral("Text");
         case Core::SourceType::Color:         return QStringLiteral("Color");
     }
@@ -333,6 +488,7 @@ static QString sourceTypeToString(Core::SourceType t) {
 static Core::SourceType stringToSourceType(const QString& s) {
     if (s == QStringLiteral("ScreenCapture")) return Core::SourceType::ScreenCapture;
     if (s == QStringLiteral("Image"))         return Core::SourceType::Image;
+    if (s == QStringLiteral("Media"))         return Core::SourceType::Media;
     if (s == QStringLiteral("Text"))          return Core::SourceType::Text;
     if (s == QStringLiteral("Color"))        return Core::SourceType::Color;
     return Core::SourceType::VideoCapture;
@@ -361,6 +517,7 @@ void MainWindow::loadScenesFromSettings() {
         auto scene = std::make_shared<Core::Scene>(name);
         scene->setId(id);
         scene->setCanvasSize(QSize(cw, ch));
+        scene->setCaptureManager(m_captureManager.get());
         int srcCount = s.beginReadArray("sources");
         for (int j = 0; j < srcCount; ++j) {
             s.setArrayIndex(j);
@@ -368,20 +525,21 @@ void MainWindow::loadScenesFromSettings() {
             Core::SourceType stype = stringToSourceType(s.value("type").toString());
             QString sname = s.value("name").toString();
             if (sname.isEmpty()) sname = QString("Source %1").arg(j + 1);
-            auto src = std::make_shared<Core::Source>(stype, sname);
+            QMap<QString, QVariant> data;
+            int dataCount = s.beginReadArray("data");
+            for (int k = 0; k < dataCount; ++k) {
+                s.setArrayIndex(k);
+                QString key = s.value("key").toString();
+                if (!key.isEmpty() && key != QStringLiteral("captureId"))
+                    data[key] = s.value("value");
+            }
+            s.endArray();
+            auto src = Core::SourceFactory::create(stype, sname, data);
             if (!sid.isEmpty()) src->setId(sid);
             src->setBounds(s.value("bounds", QRect(0, 0, cw, ch)).toRect());
             src->setOpacity(static_cast<float>(s.value("opacity", 1.0).toDouble()));
             src->setVisible(s.value("visible", true).toBool());
             src->setLocked(s.value("locked", false).toBool());
-            int dataCount = s.beginReadArray("data");
-            for (int k = 0; k < dataCount; ++k) {
-                s.setArrayIndex(k);
-                QString key = s.value("key").toString();
-                if (!key.isEmpty())
-                    src->setData(key, s.value("value"));
-            }
-            s.endArray();
             scene->addSource(src);
         }
         s.endArray();
@@ -438,37 +596,7 @@ void MainWindow::saveScenesToSettings() {
 }
 
 void MainWindow::startCapturesForScenes() {
-    for (const auto& scene : m_scenes) {
-        for (const auto& source : scene->sources()) {
-            if (source->data("captureId").toString().isEmpty()) {
-                if (source->type() == Core::SourceType::VideoCapture) {
-                    QString deviceId = source->data("deviceId").toString();
-                    if (deviceId.isEmpty()) continue;
-                    QSize outSize = m_previewCompositor->outputSize();
-                    int w = source->data("width").toInt();
-                    if (w <= 0) w = outSize.width() > 0 ? outSize.width() : 1920;
-                    int h = source->data("height").toInt();
-                    if (h <= 0) h = outSize.height() > 0 ? outSize.height() : 1080;
-                    int fps = source->data("fps").toInt();
-                    if (fps <= 0) fps = 30;
-                    QString captureId = m_captureManager->startVideoCapture(deviceId, w, h, fps);
-                    if (!captureId.isEmpty()) {
-                        source->setData("captureId", captureId);
-                        source->setData("deviceName", source->data("deviceName"));
-                    }
-                } else if (source->type() == Core::SourceType::ScreenCapture) {
-                    int displayId = source->data("displayId").toInt();
-                    QRect region = source->data("geometry").toRect();
-                    auto src = source;
-                    m_captureManager->startScreenCaptureAsync(displayId, region, 30, [src](const QString& captureId) {
-                        if (!captureId.isEmpty())
-                            src->setData("captureId", captureId);
-                    });
-                }
-            }
-        }
-    }
-    // Fallback: assign default camera to any VideoCapture still without captureId
+    // Step 6: init() runs when addSource; fallback for VideoCapture without deviceId
     startDefaultCameras();
 }
 
@@ -476,19 +604,58 @@ void MainWindow::createDefaultScenes() {
     QSize out = m_previewCompositor->outputSize();
     int w = out.width();
     int h = out.height();
+    int fps = m_settingsDialog ? m_settingsDialog->getRecorderSettings().fps : 30;
+    if (fps <= 0) fps = 30;
+
+    // Primary display for screen capture
+    auto displays = Core::ScreenCapture::getAvailableDisplays();
+    int displayId = 0;
+    QRect displayGeometry(0, 0, w, h);
+    if (!displays.isEmpty()) {
+        displayId = displays.first().displayId;
+        displayGeometry = displays.first().geometry;
+    }
+
+    // Default camera for video capture
+    QString deviceId, deviceName;
+    auto devices = Core::VideoCapture::getAvailableDevices();
+    if (!devices.isEmpty()) {
+        const Core::VideoCapture::DeviceInfo* dev = nullptr;
+        for (const auto& d : devices) {
+            QString lo = d.name.toLower();
+            if (lo.contains("facetime") || lo.contains("built-in") || lo.contains("integrated")) {
+                dev = &d;
+                break;
+            }
+        }
+        if (!dev) dev = &devices.first();
+        deviceId = dev->id;
+        deviceName = dev->name;
+    }
 
     // Scene 1: Full Screen
     auto scene1 = std::make_shared<Core::Scene>("Full Screen");
     scene1->setCanvasSize(out);
-    auto screenSource = std::make_shared<Core::Source>(Core::SourceType::ScreenCapture, "Primary Display");
+    scene1->setCaptureManager(m_captureManager.get());
+    QMap<QString, QVariant> screenData;
+    screenData["displayId"] = displayId;
+    screenData["geometry"] = displayGeometry;
+    screenData["fps"] = 30;
+    auto screenSource = Core::SourceFactory::create(Core::SourceType::ScreenCapture, "Primary Display", screenData);
     screenSource->setBounds(QRect(0, 0, w, h));
     scene1->addSource(screenSource);
     m_scenes.append(scene1);
 
-    // Scene 2: Webcam (camera full frame, landscape by default)
+    // Scene 2: Webcam
     auto scene2 = std::make_shared<Core::Scene>("Webcam");
     scene2->setCanvasSize(out);
-    auto camSource = std::make_shared<Core::Source>(Core::SourceType::VideoCapture, "Camera");
+    scene2->setCaptureManager(m_captureManager.get());
+    QMap<QString, QVariant> camData;
+    camData["deviceId"] = deviceId;
+    camData["deviceName"] = deviceName;
+    camData["resolution"] = out;
+    camData["fps"] = fps;
+    auto camSource = Core::SourceFactory::create(Core::SourceType::VideoCapture, "Camera", camData);
     camSource->setBounds(QRect(0, 0, w, h));
     scene2->addSource(camSource);
     m_scenes.append(scene2);
@@ -496,13 +663,13 @@ void MainWindow::createDefaultScenes() {
     // Scene 3: Picture-in-Picture
     auto scene3 = std::make_shared<Core::Scene>("Picture-in-Picture");
     scene3->setCanvasSize(out);
-    auto screenSource2 = std::make_shared<Core::Source>(Core::SourceType::ScreenCapture, "Screen");
+    scene3->setCaptureManager(m_captureManager.get());
+    auto screenSource2 = Core::SourceFactory::create(Core::SourceType::ScreenCapture, "Screen", screenData);
     screenSource2->setBounds(QRect(0, 0, w, h));
     scene3->addSource(screenSource2);
-    auto camSource2 = std::make_shared<Core::Source>(Core::SourceType::VideoCapture, "Webcam");
-    // PiP: bottom-right corner, ~20% width
+    auto camSource2 = Core::SourceFactory::create(Core::SourceType::VideoCapture, "Webcam", camData);
     int pipW = w * 20 / 100;
-    int pipH = pipW * 9 / 16;  // keep 16:9 for camera
+    int pipH = pipW * 9 / 16;
     if (pipH > h * 30 / 100) { pipH = h * 30 / 100; pipW = pipH * 16 / 9; }
     camSource2->setBounds(QRect(w - pipW - 24, h - pipH - 24, pipW, pipH));
     scene3->addSource(camSource2);
@@ -510,9 +677,6 @@ void MainWindow::createDefaultScenes() {
 
     m_scenePanel->setScenes(m_scenes);
     m_autoSwitcher->setAvailableScenes(m_scenes);
-
-    // Start camera for default VideoCapture sources so they show real feed
-    startDefaultCameras();
 }
 
 void MainWindow::applyOutputSizeFromSettings() {
@@ -524,6 +688,7 @@ void MainWindow::applyOutputSizeFromSettings() {
         out = QSize(1920, 1080);
     m_previewCompositor->setOutputSize(out);
     m_programCompositor->setOutputSize(out);
+    if (m_renderPipeline) m_renderPipeline->setOutputSize(out);
     qDebug() << "MainWindow: Output size set to" << out << "(from settings)";
 }
 
@@ -577,25 +742,33 @@ void MainWindow::startDefaultCameras() {
                 }
             }
         }
-        
-        // Apply auto-switcher settings
-        if (m_autoSwitcher) {
-            m_autoSwitcher->setInactivityTimeout(m_settingsDialog->getInactivityTimeout());
-            m_autoSwitcher->setCycleInterval(m_settingsDialog->getCycleInterval());
-            m_autoSwitcher->setCycleEnabled(m_settingsDialog->isAutoCycleEnabled());
-            
-            // If master switch is ON, restart to reflect changes
-            if (m_autoSwitchButton->isChecked()) {
-                m_autoSwitcher->setEnabled(false);
-                m_autoSwitcher->setEnabled(true);
-            }
+    }
+
+    // Apply auto-switcher settings once (not once per scene).
+    if (m_autoSwitcher) {
+        m_autoSwitcher->setInactivityTimeout(m_settingsDialog->getInactivityTimeout());
+        m_autoSwitcher->setCycleInterval(m_settingsDialog->getCycleInterval());
+        m_autoSwitcher->setCycleEnabled(m_settingsDialog->isAutoCycleEnabled());
+
+        // If master switch is ON, restart to reflect changes.
+        if (m_autoSwitchButton->isChecked()) {
+            m_autoSwitcher->setEnabled(false);
+            m_autoSwitcher->setEnabled(true);
         }
     }
 }
 
 void MainWindow::connectSignals() {
+    // Theme change from Settings → General (apply immediately when user clicks OK)
+    connect(m_settingsDialog, &UI::SettingsDialog::themeChanged, this, [](const QString& themeId) {
+        if (!themeId.isEmpty()) {
+            UI::StyleManager::setCurrentThemeId(themeId);
+            qApp->setStyleSheet(UI::getApplicationStyleSheet(themeId));
+        }
+    });
+
     // Scene panel - clicking a scene sets it to preview
-    connect(m_scenePanel, &ScenePanel::sceneSelected, 
+    connect(m_scenePanel, &ScenePanel::sceneSelected,
             this, &MainWindow::onSceneSelected);
     
     // Scene panel - reorder
@@ -634,24 +807,26 @@ void MainWindow::connectSignals() {
             this, [this](const QString& sceneId) {
         for (const auto& scene : m_scenes) {
             if (scene->id() == sceneId) {
-                // Create duplicate scene
                 auto newScene = std::make_shared<Core::Scene>(scene->name() + " Copy");
                 newScene->setCanvasSize(scene->canvasSize());
-                
-                // Copy all sources
+                newScene->setCaptureManager(m_captureManager.get());
                 for (const auto& source : scene->sources()) {
-                    auto newSource = std::make_shared<Core::Source>(
-                        source->type(), source->name());
+                    QMap<QString, QVariant> data;
+                    for (auto it = source->allData().constBegin(); it != source->allData().constEnd(); ++it) {
+                        if (it.key() != QStringLiteral("captureId")) data[it.key()] = it.value();
+                    }
+                    auto newSource = Core::SourceFactory::create(source->type(), source->name(), data);
                     newSource->setBounds(source->bounds());
                     newSource->setOpacity(source->opacity());
                     newSource->setVisible(source->isVisible());
-                    // TODO: Copy source data
+                    newSource->setLocked(source->isLocked());
                     newScene->addSource(newSource);
                 }
                 
                 m_scenes.append(newScene);
                 m_scenePanel->setScenes(m_scenes);
                 m_autoSwitcher->setAvailableScenes(m_scenes);
+                startCapturesForScenes();
                 m_statusLabel->setText("Scene duplicated: " + newScene->name());
                 break;
             }
@@ -674,6 +849,12 @@ void MainWindow::connectSignals() {
         for (int i = 0; i < m_scenes.size(); ++i) {
             if (m_scenes[i]->id() == sceneId) {
                 QString name = m_scenes[i]->name();
+                for (const auto& source : m_scenes[i]->sources()) {
+                    const QString captureId = source->data("captureId").toString();
+                    if (!captureId.isEmpty()) {
+                        m_captureManager->stopCapture(captureId);
+                    }
+                }
                 m_scenes.removeAt(i);
                 m_scenePanel->setScenes(m_scenes);
                 m_autoSwitcher->setAvailableScenes(m_scenes);
@@ -706,7 +887,12 @@ void MainWindow::connectSignals() {
     // Source panel
     m_sourcePanel->setCaptureManager(m_captureManager);
     connect(m_sourcePanel, &SourcePanel::sourceSelected,
-            this, &MainWindow::onSourceSelected);
+            this, [this](const QString& sourceId) {
+        onSourceSelected(sourceId);
+        if (m_studioModeWidget) {
+            m_studioModeWidget->setPreviewSelectedSourceId(sourceId);
+        }
+    });
     connect(m_sourcePanel, &SourcePanel::sourcePropertiesApplied,
             this, &MainWindow::onSourcePropertiesApplied);
     
@@ -775,6 +961,13 @@ void MainWindow::connectSignals() {
         m_settingsDialog->raise();
         m_settingsDialog->activateWindow();
     });
+    connect(m_audioMixerPanel, &AudioMixerPanel::monitoringToggled, this, [this](bool enabled) {
+        m_statusLabel->setText(enabled ? "Audio monitoring enabled — level meters active" : "Audio monitoring disabled");
+        QTimer::singleShot(2500, this, [this]() {
+            if (!m_isRecording && !m_isStreaming && m_statusLabel->text().contains("monitoring"))
+                m_statusLabel->setText("Ready — Add sources, press T or TRANSITION to put preview on program");
+        });
+    });
 
     // Connect AudioMixerPanel to AudioCapture for Mic control
     connect(m_audioMixerPanel, &AudioMixerPanel::channelVolumeChanged, this, [this](const QString& name, int volume) {
@@ -814,30 +1007,36 @@ void MainWindow::connectSignals() {
     // Route system audio from CaptureManager to Desktop Audio filter chain
     connect(m_captureManager.get(), &Core::CaptureManager::audioUpdated, this, [this](const QString& id, const QByteArray& data, int sampleCount) {
         if (m_desktopCapture) {
-            m_desktopCapture->pushAudioData(data, sampleCount);
+            QMetaObject::invokeMethod(m_desktopCapture.get(), "pushAudioData", Qt::QueuedConnection,
+                Q_ARG(QByteArray, data), Q_ARG(int, sampleCount));
         }
     });
 
     // Studio mode - transition button
+    connect(m_studioModeWidget, &StudioModeWidget::previewRefreshRequested,
+            this, &MainWindow::updatePreviews);
+    connect(m_studioModeWidget, &StudioModeWidget::sourceSelected,
+            this, &MainWindow::onSourceSelected);
     connect(m_studioModeWidget, &StudioModeWidget::transitionRequested,
             this, &MainWindow::onTransitionRequested);
     
-    // Connect recorder to receive mixed audio
-    auto mixAndRecord = [this](const QByteArray& data) {
-        if (m_isRecording && m_recorder) {
-            m_recorder->addAudioData(data, data.size() / (2 * sizeof(int16_t)), QDateTime::currentMSecsSinceEpoch());
+    // Step 5: AudioMixer — fixed 48kHz, resampling, low-latency mix, audio master clock
+    connect(m_micCapture.get(), &Core::AudioCapture::audioReady, this, [this](const QByteArray& data, int count) {
+        if (m_audioMixer) {
+            const int ch = (m_micCapture && m_micCapture->channels() > 0) ? m_micCapture->channels() : 2;
+            m_audioMixer->pushAudio("mic", data, count, m_micCapture->sampleRate(), ch);
         }
-    };
-
-    connect(m_micCapture.get(), &Core::AudioCapture::audioReady, this, [this, mixAndRecord](const QByteArray& data, int count) {
-        // Individual processing handled by capture objects. 
-        // For simplicity, we send both to recorder; the recorder should handle buffering.
-        // Better: implement a real-time mixer. 
-        mixAndRecord(data); 
     });
-
-    connect(m_desktopCapture.get(), &Core::AudioCapture::audioReady, this, [this, mixAndRecord](const QByteArray& data, int count) {
-        mixAndRecord(data);
+    connect(m_desktopCapture.get(), &Core::AudioCapture::audioReady, this, [this](const QByteArray& data, int count) {
+        if (m_audioMixer) {
+            const int ch = (m_desktopCapture && m_desktopCapture->channels() > 0) ? m_desktopCapture->channels() : 2;
+            m_audioMixer->pushAudio("desktop", data, count, m_desktopCapture->sampleRate(), ch);
+        }
+    });
+    connect(m_audioMixer.get(), &Core::AudioMixer::mixedAudioReady, this, [this](const QByteArray& data, int samples, qint64 ptsMs) {
+        if (!m_isRecording && !m_isStreaming) return;
+        if (m_isRecording && m_recorder) m_recorder->addAudioData(data, samples, ptsMs);
+        if (m_isStreaming && m_streamer) m_streamer->addAudioData(data, samples, ptsMs);
     });
 
     // Recorder signals
@@ -845,19 +1044,33 @@ void MainWindow::connectSignals() {
             this, &MainWindow::updateDuration);
     connect(m_recorder.get(), &Core::Recorder::error,
             this, &MainWindow::onRecorderError);
+
+    connect(m_streamer.get(), &Core::Streamer::error,
+            this, &MainWindow::onStreamerError);
+    connect(m_streamer.get(), &Core::Streamer::stopped, this, [this]() {
+        m_isStreaming = false;
+        if (m_streamButton) {
+            m_streamButton->setText("▶ Go Live");
+            m_streamButton->setChecked(false);
+        }
+        m_statusLabel->setText("Stream ended");
+    });
     
     // Auto-switcher - transitions to program automatically
     connect(m_autoSwitcher.get(), &Core::AutoSwitcher::switchToScene,
             this, [this](const QString& sceneId, const QString& reason) {
         for (const auto& scene : m_scenes) {
             if (scene->id() == sceneId) {
-                // Set to preview first
+                // Set to preview regardless of current state
                 m_previewScene = scene;
                 m_previewCompositor->setScene(m_previewScene);
                 m_studioModeWidget->setPreviewScene(m_previewScene);
                 m_sourcePanel->setScene(m_previewScene);
+                if (m_renderPipeline) m_renderPipeline->setPreviewScene(m_previewScene);
                 
-                // Then auto-transition to program
+                // If it's already the program scene, just ensure the switcher state is synced
+                // but usually the cycle will find a DIFFERENT scene next time.
+                // We force transition anyway if it's different, or just refresh.
                 onTransitionRequested();
                 
                 m_statusLabel->setText("Auto-switched: " + reason);
@@ -866,48 +1079,114 @@ void MainWindow::connectSignals() {
         }
     });
 
-    // Record program output (skip raw frame during transition; we send blended frame from updatePreviews)
-    connect(m_programCompositor.get(), &Core::SceneCompositor::frameComposited,
-            m_recorder.get(), [this](const QImage& frame) {
-        if (m_transitionInProgress) return;
-        if (m_recorder->isRecording()) {
-            m_recorder->addVideoFrame(frame, QDateTime::currentMSecsSinceEpoch());
-        }
-    });
+    // Recording/streaming now receives frames from RenderPipeline (programFrameReady)
 }
 
 void MainWindow::onStartStopRecording() {
     if (!m_isRecording) {
         // Start recording
         auto settings = m_settingsDialog->getRecorderSettings();
-        
+        QSize out = m_previewCompositor->outputSize();
+        if (out.isEmpty() || out.width() <= 0 || out.height() <= 0) {
+            out = QSize(1920, 1080);
+        }
+        if (settings.width <= 0 || settings.height <= 0) {
+            settings.width = out.width();
+            settings.height = out.height();
+        }
+        // Don't upscale: cap recording resolution to compositor output (upscaling degrades quality)
+        if (settings.width > out.width() || settings.height > out.height()) {
+            settings.width = out.width();
+            settings.height = out.height();
+        }
         // Generate output filename if not set
         if (settings.outputPath.isEmpty()) {
             QString videosPath = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
             QString timestamp = QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss");
-            settings.outputPath = QString("%1/recording_%2.mp4").arg(videosPath, timestamp);
+            bool useMov = (settings.codec == Core::Recorder::Codec::PRORES_422);
+            settings.outputPath = QString("%1/recording_%2.%3").arg(videosPath, timestamp, useMov ? "mov" : "mp4");
         }
         
+        // Start mic first to get actual device rate (may differ from settings, e.g. 44100)
+        QString micId = settings.audioInputDeviceId.isEmpty() ? QStringLiteral("default") : settings.audioInputDeviceId;
+        QMetaObject::invokeMethod(m_micCapture.get(), "stop", Qt::BlockingQueuedConnection);
+        bool started = false;
+        QMetaObject::invokeMethod(m_micCapture.get(), "start", Qt::BlockingQueuedConnection,
+            Q_RETURN_ARG(bool, started),
+            Q_ARG(QString, micId), Q_ARG(int, settings.audioSampleRate), Q_ARG(int, settings.audioChannels));
+        if (!started) {
+            m_recordButton->setChecked(false);
+            m_statusLabel->setText("Failed to start microphone (check Settings → Audio)");
+            return;
+        }
+        settings.actualAudioInputRate = m_micCapture->sampleRate();
+        if (m_audioMixer && !m_audioMixer->isRunning()) m_audioMixer->start();  // Step 5: avoid reset if already streaming
+
         if (m_recorder->start(settings)) {
-            QString micId = settings.audioInputDeviceId.isEmpty() ? QStringLiteral("default") : settings.audioInputDeviceId;
-            m_micCapture->start(micId, settings.audioSampleRate, settings.audioChannels);
+            int targetFps = settings.fps;
+            if (m_isStreaming) {
+                auto streamSettings = m_settingsDialog->getStreamerSettings();
+                targetFps = qMax(targetFps, streamSettings.fps);
+            }
+            if (m_frameTiming) {
+                m_frameTiming->setTargetFps(targetFps);
+                m_frameTiming->reset();
+            }
             m_isRecording = true;
             m_recordButton->setText("Stop Recording");
             m_recordButton->setChecked(true);
-            m_statusLabel->setText("Recording to: " + settings.outputPath);
+            m_statusLabel->setText("REC ● Recording to: " + QFileInfo(settings.outputPath).fileName());
         } else {
             m_recordButton->setChecked(false);
             m_statusLabel->setText("Failed to start recording");
         }
     } else {
-        // Stop recording
-        m_micCapture->stop();
         m_recorder->stop();
         m_isRecording = false;
+        if (m_audioMixer && !m_isStreaming) m_audioMixer->stop();
         m_recordButton->setText("Start Recording");
         m_recordButton->setChecked(false);
         m_statusLabel->setText("Recording stopped");
         m_durationLabel->setText("00:00:00");
+    }
+}
+
+void MainWindow::onStartStopStreaming() {
+    if (!m_isStreaming) {
+        auto settings = m_settingsDialog->getStreamerSettings();
+        if (settings.streamUrl.isEmpty() || !settings.streamUrl.startsWith("rtmp://")) {
+            m_streamButton->setChecked(false);
+            m_statusLabel->setText("Enter stream key (or custom URL) in Settings → Streaming");
+            m_settingsDialog->showStreamingTab();
+            m_settingsDialog->show();
+            return;
+        }
+        if (m_streamer->start(settings)) {
+            if (m_audioMixer && !m_audioMixer->isRunning()) m_audioMixer->start();  // Step 5: avoid reset if already recording
+            int targetFps = settings.fps;
+            if (m_isRecording) {
+                auto recSettings = m_settingsDialog->getRecorderSettings();
+                targetFps = qMax(targetFps, recSettings.fps);
+            }
+            if (m_frameTiming) {
+                m_frameTiming->setTargetFps(targetFps);
+                m_frameTiming->reset();
+            }
+            m_isStreaming = true;
+            m_streamButton->setText("● End Stream");
+            m_streamButton->setChecked(true);
+            m_statusLabel->setText("LIVE ● Streaming to " + settings.streamUrl.section('/', 2, 2) + "...");
+        } else {
+            m_streamButton->setChecked(false);
+            m_statusLabel->setText("Failed to start stream (check URL and key)");
+        }
+    } else {
+        m_streamer->stop();
+        m_isStreaming = false;
+        if (m_audioMixer && !m_isRecording) m_audioMixer->stop();
+        m_streamButton->setText("▶ Go Live");
+        m_streamButton->setChecked(false);
+        m_statusLabel->setText("Stream ended");
     }
 }
 
@@ -919,7 +1198,8 @@ void MainWindow::onSceneSelected(const QString& sceneId) {
             m_previewCompositor->setScene(m_previewScene);
             m_studioModeWidget->setPreviewScene(m_previewScene);
             m_sourcePanel->setScene(m_previewScene);
-            m_statusLabel->setText("Preview: " + scene->name() + " (Click TRANSITION to go live)");
+            if (m_renderPipeline) m_renderPipeline->setPreviewScene(m_previewScene);
+            m_statusLabel->setText("Preview: " + scene->name() + " (Click TRANSITION to put on program)");
             break;
         }
     }
@@ -927,6 +1207,9 @@ void MainWindow::onSceneSelected(const QString& sceneId) {
 
 void MainWindow::onSourceSelected(const QString& sourceId) {
     m_statusLabel->setText("Source selected: " + sourceId);
+    if (m_sourcePanel && m_studioModeWidget) {
+        m_sourcePanel->setSelectedSourceId(sourceId);
+    }
 }
 
 void MainWindow::onSourcePropertiesApplied(const QString& sourceId) {
@@ -962,6 +1245,7 @@ void MainWindow::onSourcePropertiesApplied(const QString& sourceId) {
             m_captureManager->setLighting(newId,
                 source->data("exposure").toInt(),
                 source->data("gamma").toInt() == 0 ? 100 : source->data("gamma").toInt());
+            m_captureManager->setQualityEnhance(newId, source->data("qualityStrength").toInt(), source->data("qualityLowLight").toInt());
 
             m_statusLabel->setText("Camera updated: " + source->data("deviceName").toString());
         }
@@ -977,6 +1261,20 @@ void MainWindow::onSourcePropertiesApplied(const QString& sourceId) {
             m_captureManager->setLighting(captureId,
                 source->data("exposure").toInt(),
                 source->data("gamma").toInt() == 0 ? 100 : source->data("gamma").toInt());
+            m_captureManager->setQualityEnhance(captureId, source->data("qualityStrength").toInt(), source->data("qualityLowLight").toInt());
+        }
+    } else if (source->type() == Core::SourceType::Media) {
+        QString mediaPath = source->data("mediaPath").toString();
+        bool loop = source->data("loop").toBool();
+        if (mediaPath.isEmpty()) return;
+        QString oldId = source->data("captureId").toString();
+        if (!oldId.isEmpty())
+            m_captureManager->stopCapture(oldId);
+        source->setData("captureId", QVariant());
+        QString newId = m_captureManager->startMediaPlayback(mediaPath, loop);
+        if (!newId.isEmpty()) {
+            source->setData("captureId", newId);
+            m_statusLabel->setText("Media updated: " + QFileInfo(mediaPath).fileName());
         }
     }
 }
@@ -984,6 +1282,7 @@ void MainWindow::onSourcePropertiesApplied(const QString& sourceId) {
 void MainWindow::onShowSettings() {
     if (m_settingsDialog->exec() == QDialog::Accepted) {
         applyOutputSizeFromSettings();
+        m_studioModeWidget->setShowFPS(m_settingsDialog->getShowFPS());
         QSize out = m_previewCompositor->outputSize();
         int w = out.width(), h = out.height();
         int fps = m_settingsDialog->getRecorderSettings().fps;
@@ -1036,7 +1335,6 @@ void MainWindow::onShowSettings() {
 
 void MainWindow::onRecorderError(const QString& message) {
     if (m_isRecording) {
-        m_micCapture->stop();
         m_recorder->stop();
         m_isRecording = false;
         m_recordButton->setText("Start Recording");
@@ -1045,6 +1343,16 @@ void MainWindow::onRecorderError(const QString& message) {
     }
     m_statusLabel->setText("Recording error");
     QMessageBox::warning(this, "Recording Error", message);
+}
+
+void MainWindow::onStreamerError(const QString& message) {
+    m_isStreaming = false;
+    if (m_streamButton) {
+        m_streamButton->setText("▶ Go Live");
+        m_streamButton->setChecked(false);
+    }
+    m_statusLabel->setText("Stream error");
+    QMessageBox::warning(this, "Stream Error", message);
 }
 
 void MainWindow::onAutoSwitcherToggled(bool enabled) {
@@ -1074,11 +1382,16 @@ void MainWindow::onTransitionRequested() {
         m_studioModeWidget->setProgramScene(m_programScene);
         m_scenePanel->setActiveScene(m_programScene->id());
         m_autoSwitcher->setCurrentScene(m_programScene->id());
+        if (m_renderPipeline) m_renderPipeline->setProgramScene(m_programScene);
         m_statusLabel->setText(QString("⚡ TRANSITIONED to: %1").arg(m_programScene->name()));
     } else {
-        // Start animated transition (driven in updatePreviews)
+        // Start animated transition (driven by RenderPipeline)
         m_transitionInProgress = true;
         m_transitionStartTime = QDateTime::currentMSecsSinceEpoch();
+        if (m_renderPipeline) {
+            m_renderPipeline->setTransitionInProgress(true);
+            m_renderPipeline->setTransitionStartTime(m_transitionStartTime);
+        }
     }
 
     m_statusLabel->setStyleSheet("QLabel { color: #00ff00; font-weight: bold; }");
@@ -1158,88 +1471,20 @@ void MainWindow::updateRecordingStatus() {
 }
 
 void MainWindow::updateDuration(qint64 durationMs) {
-    m_durationLabel->setText(formatDuration(durationMs));
+    QString s = formatDuration(durationMs);
+    if (m_isRecording && m_recorder) {
+        qint64 bytes = m_recorder->fileSize();
+        if (bytes > 0) {
+            double mb = bytes / (1024.0 * 1024.0);
+            s += QString(" | %1 MB").arg(mb, 0, 'f', 1);
+        }
+    }
+    m_durationLabel->setText(s);
 }
 
 void MainWindow::updatePreviews() {
-    if (!m_studioModeWidget || !isVisible()) return;
-    QSize out = m_previewCompositor->outputSize();
-    if (out.isEmpty() || out.width() <= 0 || out.height() <= 0) return;
-    // Throttle: cap at 30 FPS unless we're in a transition (smooth animation)
-    qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (!m_transitionInProgress && (now - m_lastPreviewUpdateTime) < kPreviewIntervalMs)
-        return;
-    m_lastPreviewUpdateTime = now;
-    // Composite and update preview monitor (pass capture manager)
-    if (m_previewScene) {
-        QImage previewFrame = m_previewCompositor->composite(m_captureManager.get());
-
-        // Apply lower third overlay to preview
-        if (!previewFrame.isNull() && m_previewLowerThirdMgr && m_previewLowerThirdMgr->isActive()) {
-            const LowerThirdItem* item = m_previewLowerThirdMgr->getCurrentItem();
-            if (item) {
-                float progress = m_previewLowerThirdMgr->getAnimationProgress();
-                LowerThirdRenderer renderer;
-                QImage overlayFrame = renderer.renderLowerThird(previewFrame, item, progress);
-                if (!overlayFrame.isNull()) previewFrame = overlayFrame;
-            }
-        }
-
-        m_studioModeWidget->updatePreviewFrame(previewFrame);
-    }
-
-    // Transition animation: blend from program (current) to preview (next) over kTransitionDurationMs
-    if (m_transitionInProgress && m_programScene && m_previewScene) {
-        qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - m_transitionStartTime;
-        float progress = static_cast<float>(elapsed) / static_cast<float>(kTransitionDurationMs);
-        if (progress >= 1.0f) {
-            progress = 1.0f;
-            m_transitionInProgress = false;
-            m_programScene = m_previewScene;
-            m_programCompositor->setScene(m_programScene);
-            m_studioModeWidget->setProgramScene(m_programScene);
-            m_scenePanel->setActiveScene(m_programScene->id());
-            m_autoSwitcher->setCurrentScene(m_programScene->id());
-            m_statusLabel->setText(QString("⚡ TRANSITIONED to: %1").arg(m_programScene->name()));
-        }
-
-        QImage fromFrame = m_programCompositor->composite(m_captureManager.get());
-        QImage toFrame = m_previewCompositor->composite(m_captureManager.get());
-        int style = static_cast<int>(m_studioModeWidget->transitionStyle());
-        QImage blended = blendTransitionFrame(fromFrame, toFrame, progress, style);
-
-        if (!blended.isNull()) {
-            if (m_programLowerThirdMgr && m_programLowerThirdMgr->isActive()) {
-                const LowerThirdItem* item = m_programLowerThirdMgr->getCurrentItem();
-                if (item) {
-                    float ltProgress = m_programLowerThirdMgr->getAnimationProgress();
-                    LowerThirdRenderer renderer;
-                    QImage overlayFrame = renderer.renderLowerThird(blended, item, ltProgress);
-                    if (!overlayFrame.isNull()) blended = overlayFrame;
-                }
-            }
-            m_studioModeWidget->updateProgramFrame(blended);
-            if (m_recorder->isRecording())
-                m_recorder->addVideoFrame(blended, QDateTime::currentMSecsSinceEpoch());
-        }
-        return;
-    }
-
-    // Normal: composite and update program monitor
-    if (m_programScene) {
-        QImage programFrame = m_programCompositor->composite(m_captureManager.get());
-
-        if (!programFrame.isNull() && m_programLowerThirdMgr && m_programLowerThirdMgr->isActive()) {
-            const LowerThirdItem* item = m_programLowerThirdMgr->getCurrentItem();
-            if (item) {
-                float progress = m_programLowerThirdMgr->getAnimationProgress();
-                LowerThirdRenderer renderer;
-                programFrame = renderer.renderLowerThird(programFrame, item, progress);
-            }
-        }
-
-        m_studioModeWidget->updateProgramFrame(programFrame);
-    }
+    // Compositing runs on dedicated render thread (RenderPipeline).
+    // This slot is kept for lower-third stateChanged; pipeline emits at ~30 FPS.
 }
 
 QString MainWindow::formatDuration(qint64 ms) const {
@@ -1254,17 +1499,29 @@ QString MainWindow::formatDuration(qint64 ms) const {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    if (m_isRecording) {
+    if (m_isRecording || m_isStreaming) {
+        QString msg = m_isRecording && m_isStreaming
+            ? "Recording and streaming are in progress. Stop and exit?"
+            : m_isStreaming
+                ? "A live stream is in progress. End stream and exit?"
+                : "A recording is in progress. Stop recording and exit?";
         QMessageBox::StandardButton reply = QMessageBox::question(
             this,
-            "Recording in Progress",
-            "A recording is in progress. Stop recording and exit?",
-            QMessageBox::Yes | QMessageBox::No
+            m_isStreaming ? "Stream in Progress" : "Recording in Progress",
+            msg,
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No
         );
-        
         if (reply == QMessageBox::Yes) {
-            m_micCapture->stop();
-            m_recorder->stop();
+            if (m_isRecording) {
+                QMetaObject::invokeMethod(m_micCapture.get(), "stop", Qt::BlockingQueuedConnection);
+                m_recorder->stop();
+                m_isRecording = false;
+            }
+            if (m_isStreaming) {
+                m_streamer->stop();
+                m_isStreaming = false;
+            }
             event->accept();
         } else {
             event->ignore();

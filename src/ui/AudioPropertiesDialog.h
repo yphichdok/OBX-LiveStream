@@ -6,8 +6,8 @@
 #include <QLabel>
 #include <QCheckBox>
 #include <memory>
-#include "core/AudioCapture.h"
-#include "core/AudioFilters.h"
+#include "../core/AudioCapture.h"
+#include "../core/AudioFilters.h"
 
 namespace UI {
 

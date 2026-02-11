@@ -7,6 +7,7 @@
 #include "../core/VideoCapture.h"
 #include "../core/ScreenCapture.h"
 #include "../core/CaptureManager.h"
+#include "../core/Source.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -14,9 +15,27 @@
 #include <QMessageBox>
 #include <QMenu>
 #include <QSizePolicy>
+#include <QSet>
 #include <QDebug>
 
 namespace UI {
+
+static QString makeUniqueSourceName(const QString& base, const QList<std::shared_ptr<Core::Source>>& sources, const QString& excludeSourceId = QString()) {
+    QSet<QString> names;
+    for (const auto& s : sources) {
+        if (s->id() != excludeSourceId) {
+            names.insert(s->name().trimmed());
+        }
+    }
+    QString candidate = base.trimmed();
+    if (candidate.isEmpty()) candidate = "Source";
+    if (!names.contains(candidate)) return candidate;
+    for (int n = 2; n < 1000; ++n) {
+        QString next = candidate + " " + QString::number(n);
+        if (!names.contains(next)) return next;
+    }
+    return candidate + " " + QString::number(999);
+}
 
 SourcePanel::SourcePanel(QWidget* parent)
     : QWidget(parent)
@@ -30,9 +49,10 @@ void SourcePanel::setupUI() {
     QVBoxLayout* mainLayout = new QVBoxLayout(this);
     mainLayout->setContentsMargins(Layout::PanelMargin, Layout::PanelMargin, Layout::PanelMargin, Layout::PanelMargin);
     mainLayout->setSpacing(Layout::PanelSpacing);
-    
+
     m_sourceList = new QListWidget(this);
-    m_sourceList->setMinimumHeight(140);
+    m_sourceList->setObjectName(PanelObjectNames::PanelList);
+    m_sourceList->setMinimumHeight(Layout::ListMinHeight);
     m_sourceList->setSpacing(0);
     m_sourceList->setUniformItemSizes(true);
     m_sourceList->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
@@ -58,13 +78,6 @@ void SourcePanel::setupUI() {
         
         m_currentScene->reorderSources(sourceIds);
     });
-    m_sourceList->setStyleSheet(
-        "QListWidget { " + PanelStyles::contentBox() + " } "
-        "QListWidget::item { " + PanelStyles::listItemBase() + " } "
-        "QListWidget::item:hover { background: #363b54; } "
-        "QListWidget::item:selected { background: #7aa2f7; color: #1a1b26; } "
-        "QListWidget::item:selected:hover { background: #7aa2f7; color: #1a1b26; }"
-    );
     connect(m_sourceList, &QListWidget::itemSelectionChanged,
             this, &SourcePanel::onSelectionChanged);
     connect(m_sourceList, &QListWidget::customContextMenuRequested,
@@ -80,20 +93,29 @@ void SourcePanel::setupUI() {
         if (!m_currentScene || sourceId.isEmpty() || newName.isEmpty()) return;
         auto source = m_currentScene->getSource(sourceId);
         if (source && newName != source->name()) {
-            source->setName(newName);
+            QString uniqueName = makeUniqueSourceName(newName, m_currentScene->sources(), sourceId);
+            source->setName(uniqueName);
+            if (uniqueName != newName) {
+                m_sourceList->blockSignals(true);
+                item->setText(uniqueName);
+                m_sourceList->blockSignals(false);
+            }
             refresh();
         }
     });
-    mainLayout->addWidget(m_sourceList);
-    
-    // Button layout at bottom (same style as Scenes / Lower Third)
+    mainLayout->addWidget(m_sourceList, 1);
+
+    // Button bar: same layout as Scenes panel
     QHBoxLayout* buttonLayout = new QHBoxLayout();
+    buttonLayout->setSpacing(Layout::ControlSpacing);
+    buttonLayout->setContentsMargins(0, Layout::PanelSpacing, 0, 0);
+
     m_addButton = new QPushButton(this);
     m_addButton->setIcon(AppIcons::plus());
     m_addButton->setIconSize(QSize(20, 20));
-    m_addButton->setText(" Add");
+    m_addButton->setText("Add");
     m_addButton->setToolTip("Add Source");
-    m_addButton->setMinimumHeight(36);
+    m_addButton->setMinimumHeight(Layout::PanelButtonBarHeight);
     m_addButton->setStyleSheet(PanelStyles::dockButton());
     connect(m_addButton, &QPushButton::clicked, this, &SourcePanel::onAddSource);
     buttonLayout->addWidget(m_addButton);
@@ -101,22 +123,21 @@ void SourcePanel::setupUI() {
     m_removeButton = new QPushButton(this);
     m_removeButton->setIcon(AppIcons::minus());
     m_removeButton->setIconSize(QSize(20, 20));
-    m_removeButton->setText(" Remove");
+    m_removeButton->setText("Remove");
     m_removeButton->setToolTip("Remove Source");
-    m_removeButton->setMinimumHeight(36);
+    m_removeButton->setMinimumHeight(Layout::PanelButtonBarHeight);
     m_removeButton->setStyleSheet(PanelStyles::dockButton());
     connect(m_removeButton, &QPushButton::clicked, this, &SourcePanel::onRemoveSource);
     buttonLayout->addWidget(m_removeButton);
 
     m_propertiesButton = new QPushButton("Properties", this);
     m_propertiesButton->setToolTip("Source Properties");
-    m_propertiesButton->setMinimumHeight(36);
+    m_propertiesButton->setMinimumHeight(Layout::PanelButtonBarHeight);
     m_propertiesButton->setStyleSheet(PanelStyles::dockButton());
     connect(m_propertiesButton, &QPushButton::clicked, this, &SourcePanel::onProperties);
     buttonLayout->addWidget(m_propertiesButton);
-    
+
     buttonLayout->addStretch();
-    
     mainLayout->addLayout(buttonLayout);
     
     updateButtonStates();
@@ -124,6 +145,9 @@ void SourcePanel::setupUI() {
 
 void SourcePanel::setScene(std::shared_ptr<Core::Scene> scene) {
     m_currentScene = scene;
+    if (m_currentScene && m_captureManager) {
+        m_currentScene->setCaptureManager(m_captureManager.get());
+    }
     refresh();
 }
 
@@ -140,12 +164,13 @@ void SourcePanel::refresh() {
         // Create list item
         QListWidgetItem* item = new QListWidgetItem();
         item->setData(Qt::UserRole, source->id());
-        item->setSizeHint(QSize(0, 36));
-        
+        item->setSizeHint(QSize(0, Layout::PanelListItemHeight));
+
         m_sourceList->addItem(item);
-        
-        // Create custom widget with inline controls
+
+        // Create custom widget (height matches item so hover/selection aligns)
         SourceListItemWidget* itemWidget = new SourceListItemWidget(source, m_sourceList);
+        itemWidget->setFixedHeight(Layout::PanelListItemHeight);
         
         // Connect signals
         connect(itemWidget, &SourceListItemWidget::visibilityToggled, 
@@ -173,6 +198,23 @@ void SourcePanel::onSelectionChanged() {
     }
 }
 
+void SourcePanel::setSelectedSourceId(const QString& sourceId) {
+    if (sourceId.isEmpty()) {
+        m_sourceList->setCurrentRow(-1);
+        return;
+    }
+    for (int i = 0; i < m_sourceList->count(); ++i) {
+        QListWidgetItem* item = m_sourceList->item(i);
+        if (item->data(Qt::UserRole).toString() == sourceId) {
+            m_sourceList->blockSignals(true);
+            m_sourceList->setCurrentRow(i);
+            m_sourceList->blockSignals(false);
+            updateButtonStates();
+            return;
+        }
+    }
+}
+
 void SourcePanel::onAddSource() {
     if (!m_currentScene) {
         QMessageBox::warning(this, "No Scene", "Please select a scene first.");
@@ -195,27 +237,14 @@ void SourcePanel::onAddSource() {
             return;
         }
         
-        QString name = configDialog.sourceName();
-        QString deviceId = configDialog.deviceId();
-        QString deviceName = configDialog.deviceName();
-        QSize resolution = configDialog.resolution();
-        int fps = configDialog.fps();
-        
-        auto source = std::make_shared<Core::Source>(type, name);
-        source->setData("deviceId", deviceId);
-        source->setData("deviceName", deviceName);
+        QString name = makeUniqueSourceName(configDialog.sourceName(), m_currentScene->sources());
+        QMap<QString, QVariant> data;
+        data["deviceId"] = configDialog.deviceId();
+        data["deviceName"] = configDialog.deviceName();
+        data["resolution"] = configDialog.resolution();
+        data["fps"] = configDialog.fps();
+        auto source = Core::SourceFactory::create(type, name, data);
         source->setBounds(QRect(1280, 720, 640, 360));
-        
-        // Start actual camera capture
-        if (m_captureManager && !deviceId.isEmpty()) {
-            QString captureId = m_captureManager->startVideoCapture(
-                deviceId, resolution.width(), resolution.height(), fps);
-            if (!captureId.isEmpty()) {
-                source->setData("captureId", captureId);
-                qDebug() << "Started camera capture:" << captureId << "for" << deviceName;
-            }
-        }
-        
         m_currentScene->addSource(source);
         refresh();
         return;
@@ -228,28 +257,14 @@ void SourcePanel::onAddSource() {
             return;
         }
         
-        QString name = configDialog.sourceName();
-        int displayId = configDialog.displayId();
-        QRect region = configDialog.captureRegion();
-        
-        auto source = std::make_shared<Core::Source>(type, name);
-        source->setData("displayId", displayId);
-        source->setData("geometry", region);
+        QString name = makeUniqueSourceName(configDialog.sourceName(), m_currentScene->sources());
+        QMap<QString, QVariant> data;
+        data["displayId"] = configDialog.displayId();
+        data["geometry"] = configDialog.captureRegion();
+        data["fps"] = 30;
+        auto source = Core::SourceFactory::create(type, name, data);
         source->setBounds(QRect(0, 0, 1920, 1080));
-        
         m_currentScene->addSource(source);
-        refresh();
-        // Start screen capture asynchronously (avoids crash when Screen Recording permission not yet granted)
-        if (m_captureManager) {
-            m_captureManager->startScreenCaptureAsync(displayId, region, 30, [this, source](const QString& captureId) {
-                if (!captureId.isEmpty()) {
-                    source->setData("captureId", captureId);
-                    qDebug() << "Started screen capture:" << captureId;
-                    refresh();
-                }
-            });
-        }
-        return;
     }
     
     if (type == Core::SourceType::Image) {
@@ -259,21 +274,42 @@ void SourcePanel::onAddSource() {
             return;
         }
         
-        QString name = configDialog.sourceName();
+        QString name = makeUniqueSourceName(configDialog.sourceName(), m_currentScene->sources());
         QString imagePath = configDialog.imagePath();
         
         if (imagePath.isEmpty()) {
             QMessageBox::warning(this, "No Image", "Please select an image file.");
             return;
         }
-        
-        auto source = std::make_shared<Core::Source>(type, name);
-        source->setData("imagePath", imagePath);
+        QMap<QString, QVariant> data;
+        data["imagePath"] = imagePath;
+        auto source = Core::SourceFactory::create(type, name, data);
         source->setBounds(QRect(640, 360, 640, 360));
-        
         m_currentScene->addSource(source);
         refresh();
         return;
+    }
+
+    if (type == Core::SourceType::Media) {
+        MediaSourceConfigDialog configDialog(this);
+        if (configDialog.exec() != QDialog::Accepted) {
+            return;
+        }
+
+        QString name = makeUniqueSourceName(configDialog.sourceName(), m_currentScene->sources());
+        QString mediaPath = configDialog.mediaPath();
+        bool loop = configDialog.loop();
+
+        if (mediaPath.isEmpty()) {
+            QMessageBox::warning(this, "No Video", "Please select a video file.");
+            return;
+        }
+        QMap<QString, QVariant> data;
+        data["mediaPath"] = mediaPath;
+        data["loop"] = loop;
+        auto source = Core::SourceFactory::create(type, name, data);
+        source->setBounds(QRect(0, 0, 1920, 1080));
+        m_currentScene->addSource(source);
     }
     
     if (type == Core::SourceType::Text) {
@@ -283,20 +319,17 @@ void SourcePanel::onAddSource() {
             return;
         }
         
-        QString name = configDialog.sourceName();
-        QString text = configDialog.text();
+        QString name = makeUniqueSourceName(configDialog.sourceName(), m_currentScene->sources());
         QFont font = configDialog.font();
-        QColor color = configDialog.color();
-        
-        auto source = std::make_shared<Core::Source>(type, name);
-        source->setData("text", text);
-        source->setData("font", font);
-        source->setData("color", color);
         int px = font.pixelSize();
         if (px <= 0) px = font.pointSize() > 0 ? static_cast<int>(font.pointSize() * 4.0 / 3.0) : 24;
-        source->setData("fontSize", px);
+        QMap<QString, QVariant> data;
+        data["text"] = configDialog.text();
+        data["font"] = font;
+        data["color"] = configDialog.color();
+        data["fontSize"] = px;
+        auto source = Core::SourceFactory::create(type, name, data);
         source->setBounds(QRect(50, 50, 800, 200));
-        
         m_currentScene->addSource(source);
         refresh();
         return;
@@ -309,13 +342,11 @@ void SourcePanel::onAddSource() {
             return;
         }
         
-        QString name = configDialog.sourceName();
-        QColor color = configDialog.color();
-        
-        auto source = std::make_shared<Core::Source>(type, name);
-        source->setData("color", color);
+        QString name = makeUniqueSourceName(configDialog.sourceName(), m_currentScene->sources());
+        QMap<QString, QVariant> data;
+        data["color"] = configDialog.color();
+        auto source = Core::SourceFactory::create(type, name, data);
         source->setBounds(QRect(0, 0, 1920, 1080));
-        
         m_currentScene->addSource(source);
         refresh();
         return;
@@ -336,7 +367,7 @@ void SourcePanel::onRemoveSource() {
     );
     
     if (reply == QMessageBox::Yes) {
-        m_currentScene->removeSource(source->id());
+        m_currentScene->removeSource(source->id());  // destroy() stops capture
         refresh();
     }
 }
@@ -368,21 +399,7 @@ void SourcePanel::onToggleVisibility() {
 }
 
 void SourcePanel::onProperties() {
-    auto source = getSelectedSource();
-    if (source) {
-        emit sourcePropertiesRequested(source->id());
-        
-        // Simple properties dialog
-        QMessageBox::information(this, "Source Properties",
-            QString("Name: %1\nType: %2\nBounds: %3,%4 %5x%6\nOpacity: %7")
-                .arg(source->name())
-                .arg(getSourceTypeName(source->type()))
-                .arg(source->bounds().x())
-                .arg(source->bounds().y())
-                .arg(source->bounds().width())
-                .arg(source->bounds().height())
-                .arg(source->opacity()));
-    }
+    onShowProperties();
 }
 
 void SourcePanel::onContextMenu(const QPoint& pos) {
@@ -433,8 +450,9 @@ void SourcePanel::onContextMenu(const QPoint& pos) {
         QString newName = QInputDialog::getText(this, "Rename Source",
                                                "New name:", QLineEdit::Normal,
                                                source->name(), &ok);
-        if (ok && !newName.isEmpty() && newName != source->name()) {
-            source->setName(newName.trimmed());
+        if (ok && !newName.isEmpty() && newName.trimmed() != source->name()) {
+            QString uniqueName = makeUniqueSourceName(newName.trimmed(), m_currentScene->sources(), source->id());
+            source->setName(uniqueName);
             refresh();
         }
     });
@@ -445,22 +463,17 @@ void SourcePanel::onContextMenu(const QPoint& pos) {
     connect(duplicateAction, &QAction::triggered, this, [this, source]() {
         if (!m_currentScene) return;
         
-        // Create a copy of the source
-        auto newSource = std::make_shared<Core::Source>(source->type(), 
-                                                        source->name() + " Copy");
-        newSource->setBounds(source->bounds().adjusted(20, 20, 20, 20)); // Offset slightly
+        QString copyName = makeUniqueSourceName(source->name() + " Copy", m_currentScene->sources());
+        QMap<QString, QVariant> data;
+        for (auto it = source->allData().constBegin(); it != source->allData().constEnd(); ++it) {
+            if (it.key() != QStringLiteral("captureId")) data[it.key()] = it.value();
+        }
+        auto newSource = Core::SourceFactory::create(source->type(), copyName, data);
+        newSource->setBounds(source->bounds().adjusted(20, 20, 20, 20));
         newSource->setOpacity(source->opacity());
         newSource->setVisible(source->isVisible());
-        
-        // Copy data
-        // Note: This is simplified - in production you'd copy all data
-        if (source->type() == Core::SourceType::VideoCapture) {
-            newSource->setData("deviceId", source->data("deviceId"));
-            newSource->setData("deviceName", source->data("deviceName"));
-            // Would need to start a new capture instance
-        }
-        
-        m_currentScene->addSource(newSource);
+        newSource->setLocked(source->isLocked());
+        m_currentScene->addSource(newSource);  // init() starts capture
         refresh();
     });
     
@@ -565,10 +578,15 @@ void SourcePanel::onContextMenu(const QPoint& pos) {
     
     menu.addSeparator();
     
-    // Filters (placeholder)
+    // Filters (open source properties where the Filters tab is available for video/screen)
     QAction* filtersAction = menu.addAction("Filters...");
-    filtersAction->setEnabled(false);
-    filtersAction->setToolTip("Coming soon");
+    const bool hasVideoFilters = source->type() == Core::SourceType::VideoCapture ||
+                                 source->type() == Core::SourceType::ScreenCapture;
+    filtersAction->setEnabled(hasVideoFilters);
+    if (!hasVideoFilters) {
+        filtersAction->setToolTip("Available for Camera and Screen sources");
+    }
+    connect(filtersAction, &QAction::triggered, this, &SourcePanel::onShowProperties);
     
     // Properties
     QAction* propertiesAction = menu.addAction("Properties");
@@ -622,6 +640,7 @@ QString SourcePanel::getSourceTypeName(Core::SourceType type) const {
         case Core::SourceType::VideoCapture: return "Video Capture";
         case Core::SourceType::ScreenCapture: return "Screen Capture";
         case Core::SourceType::Image: return "Image";
+        case Core::SourceType::Media: return "Media";
         case Core::SourceType::Text: return "Text";
         case Core::SourceType::Color: return "Color";
         default: return "Unknown";
@@ -634,7 +653,7 @@ void SourcePanel::onShowProperties() {
         return;
     }
     
-    SourcePropertiesDialog dialog(source, this);
+    SourcePropertiesDialog dialog(source, m_currentScene, this);
     connect(&dialog, &SourcePropertiesDialog::propertiesChanged,
             this, [this](const QString& sourceId) {
         emit sourcePropertiesApplied(sourceId);
