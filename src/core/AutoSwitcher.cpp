@@ -249,9 +249,11 @@ void AutoSwitcher::onMouseIdle() {
         return;
     }
     QString targetSceneId;
+    QString matchedRuleId;
     for (const auto& rule : m_rules) {
         if (rule->isEnabled() && rule->type() == SwitchRuleType::Inactivity) {
             targetSceneId = rule->targetSceneId();
+            matchedRuleId = rule->id();
             break;
         }
     }
@@ -260,6 +262,9 @@ void AutoSwitcher::onMouseIdle() {
     }
     if (targetSceneId != m_currentSceneId) {
         emit switchToScene(targetSceneId, "Inactivity timeout");
+        if (!matchedRuleId.isEmpty()) {
+            emit ruleTriggered(matchedRuleId);
+        }
         qDebug() << "AutoSwitcher: inactivity timeout -> switch to" << targetSceneId;
     }
 }

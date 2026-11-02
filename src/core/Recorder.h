@@ -10,6 +10,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <queue>
+#include <atomic>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -63,9 +64,15 @@ public:
     ~Recorder();
 
     /**
-     * @brief Start recording with specified settings
+     * @brief Start recording with specified settings (synchronous; blocks until init done).
      */
     bool start(const Settings& settings);
+
+    /**
+     * @brief Start recording asynchronously so main thread keeps processing mic/mixer.
+     * Emits started() when ready; audio/video during init are buffered (pre-roll).
+     */
+    void startAsync(const Settings& settings);
 
     /**
      * @brief Stop recording and finalize file
@@ -85,12 +92,15 @@ public:
     void addVideoFrame(const QImage& frame, qint64 timestamp);
 
     /**
-     * @brief Add audio data to the recording
-     * @param data PCM audio data (16-bit signed, interleaved)
-     * @param samples Number of samples per channel
-     * @param timestamp Audio timestamp in milliseconds
+     * @brief Add audio data to the recording (expects 48 kHz stereo S16 from mixer).
      */
     void addAudioData(const QByteArray& data, int samples, qint64 timestamp);
+
+    /**
+     * @brief Add raw mic audio at any sample rate; resampled to 48k stereo for encoding.
+     * Use this as a direct mic path when mixer path fails.
+     */
+    void addRawAudio(const QByteArray& data, int samples, int sampleRate, int channels, qint64 timestamp);
 
     /**
      * @brief Get current recording duration
@@ -110,6 +120,8 @@ signals:
 
 private:
     bool m_isRecording = false;
+    bool m_starting = false;  // true while startAsync init is in progress; accept pre-roll
+    std::atomic<bool> m_initComplete{false};  // set true only after codec contexts are written (async start)
     Settings m_settings;
     qint64 m_duration = 0;
     qint64 m_startTime = 0;
@@ -127,6 +139,9 @@ private:
     int m_swsDstW = 0;
     int m_swsDstH = 0;
     SwrContext* m_swrCtx = nullptr;
+    SwrContext* m_swrRaw = nullptr;  // raw mic (any rate) -> 48k stereo S16
+    int m_rawInRate = 0;
+    int m_rawChannels = 0;
     AVFrame* m_videoFrame = nullptr;
     AVFrame* m_audioFrame = nullptr;
     AVAudioFifo* m_audioFifo = nullptr;
@@ -134,10 +149,12 @@ private:
     qint64 m_videoFrameCount = 0;
     qint64 m_submittedFrameCount = 0;
     qint64 m_audioSampleCount = 0;
+    qint64 m_lastDurationEmitMs = -1;
 
-    // Timestamp normalization
+    // Single time base for A/V sync: origin = min(first video PTS, first audio PTS)
     qint64 m_firstVideoPts = -1;
     qint64 m_firstAudioPts = -1;
+    qint64 m_firstPts = -1;
     
     // Initialization
     bool initFFmpeg();
@@ -150,6 +167,8 @@ private:
     
     // Encoding thread
     void processEncoding();
+    void emitDurationIfNeeded(qint64 durationMs);
+    void updateFirstPts();
     
     struct VideoFrame {
         QImage image;
@@ -169,6 +188,14 @@ private:
     std::queue<VideoFrame> m_videoQueue;
     std::queue<AudioFrame> m_audioQueue;
     std::mutex m_writeMutex;
+
+    // Pre-roll: buffer audio/video during async start so none is lost
+    std::mutex m_preRollMutex;
+    std::queue<VideoFrame> m_preRollVideo;
+    std::queue<AudioFrame> m_preRollAudio;
+    static constexpr size_t kMaxPreRollVideoFrames = 90;   // ~3 sec at 30 fps
+    static constexpr size_t kMaxPreRollAudioChunks = 300;  // ~3 sec at 10 ms
+    void flushPreRollToQueues();
 
     // Cleanup
     void cleanup();

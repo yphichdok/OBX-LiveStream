@@ -5,6 +5,9 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QDateTime>
+#include <limits>
+#include <vector>
+#include <algorithm>
 
 namespace Core {
 
@@ -87,10 +90,12 @@ bool Recorder::start(const Settings& settings) {
     m_videoFrameCount = 0;
     m_submittedFrameCount = 0;
     m_audioSampleCount = 0;
+    m_lastDurationEmitMs = -1;
     
-    // Reset timestamp normalization
+    // Reset timestamp normalization (single origin for A/V sync)
     m_firstVideoPts = -1;
     m_firstAudioPts = -1;
+    m_firstPts = -1;
     
     // Start encoding thread
     m_stopThread = false;
@@ -103,6 +108,76 @@ bool Recorder::start(const Settings& settings) {
     return true;
 }
 
+void Recorder::startAsync(const Settings& settings) {
+    if (m_isRecording || m_starting) {
+        qWarning() << "Recorder: already recording or start in progress";
+        return;
+    }
+    m_settings = settings;
+    if (m_settings.codec == Codec::PRORES_422 && m_settings.outputPath.endsWith(".mp4", Qt::CaseInsensitive)) {
+        m_settings.outputPath.chop(4);
+        m_settings.outputPath += ".mov";
+    }
+    if (m_settings.outputPath.isEmpty()) {
+        emit error("Output path is empty");
+        return;
+    }
+    if (m_settings.width <= 0 || m_settings.height <= 0) {
+        m_settings.width = m_settings.width <= 0 ? 1920 : m_settings.width;
+        m_settings.height = m_settings.height <= 0 ? 1080 : m_settings.height;
+    }
+    QFileInfo fileInfo(m_settings.outputPath);
+    QDir dir = fileInfo.dir();
+    if (!dir.exists()) dir.mkpath(".");
+    if (fileInfo.isDir()) {
+        QString timestamp = QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss");
+        m_settings.outputPath = QDir(m_settings.outputPath).filePath(QString("recording_%1.mp4").arg(timestamp));
+    }
+
+    m_isRecording = true;
+    m_starting = true;
+    m_initComplete.store(false, std::memory_order_release);
+    m_recordClock.start();
+    m_firstVideoPts = m_firstAudioPts = m_firstPts = -1;
+
+    std::thread initThread([this]() {
+        if (!initFFmpeg()) {
+            cleanup();
+            m_isRecording = false;
+            m_starting = false;
+            m_initComplete.store(false, std::memory_order_release);
+            emit error("Failed to initialize FFmpeg");
+            return;
+        }
+        m_startTime = QDateTime::currentMSecsSinceEpoch();
+        m_duration = 0;
+        m_videoFrameCount = 0;
+        m_submittedFrameCount = 0;
+        m_audioSampleCount = 0;
+        m_lastDurationEmitMs = -1;
+        m_firstVideoPts = -1;
+        m_firstAudioPts = -1;
+        m_firstPts = -1;
+
+        flushPreRollToQueues();
+
+        if (!m_isRecording || !m_starting) {
+            cleanup();
+            m_starting = false;
+            m_initComplete.store(false, std::memory_order_release);
+            return;
+        }
+        m_stopThread = false;
+        m_encodingThread = std::thread(&Recorder::processEncoding, this);
+        // Signal init complete only after codec contexts are fully written (synchronizes with addVideoFrame/addAudioData)
+        m_initComplete.store(true, std::memory_order_release);
+        m_starting = false;
+        emit started();
+        qDebug() << "Recorder: started successfully (async)";
+    });
+    initThread.detach();
+}
+
 void Recorder::stop() {
     if (!m_isRecording) {
         return;
@@ -111,6 +186,7 @@ void Recorder::stop() {
     qDebug() << "Recorder: stopping...";
     
     m_isRecording = false;
+    m_starting = false;
     
     // Signal thread to stop
     {
@@ -195,78 +271,207 @@ void Recorder::stop() {
     qDebug() << "Recorder: stopped";
     qDebug() << "  Frames:" << m_videoFrameCount;
     qDebug() << "  Duration:" << m_duration << "ms";
-    
+    emitDurationIfNeeded(m_duration);
     emit stopped();
 }
 
 void Recorder::addVideoFrame(const QImage& frame, qint64 timestamp) {
-    if (!m_isRecording) {
-        return;
-    }
-    if (frame.isNull() || frame.width() <= 0 || frame.height() <= 0) {
-        return;
-    }
-    
-    m_duration = m_recordClock.isValid() ? m_recordClock.elapsed() : 0;
+    if (!m_isRecording) return;
+    if (frame.isNull() || frame.width() <= 0 || frame.height() <= 0) return;
+
+    qint64 pts = (timestamp >= 0) ? timestamp : (m_recordClock.isValid() ? m_recordClock.elapsed() : 0);
     VideoFrame vFrame;
     vFrame.image = frame.copy();
-    
-    // Normalize timestamp to start at 0
-    qint64 pts = (timestamp >= 0) ? timestamp : m_duration;
-    
-    if (m_firstVideoPts < 0) {
-        m_firstVideoPts = pts;
+    vFrame.pts = pts;
+
+    if (m_starting && !m_initComplete.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(m_preRollMutex);
+        if (m_preRollVideo.size() < kMaxPreRollVideoFrames) {
+            m_preRollVideo.push(vFrame);
+        }
+        return;
     }
-    pts -= m_firstVideoPts;
+
+    if (m_firstVideoPts < 0) m_firstVideoPts = pts;
+    updateFirstPts();
+    pts -= (m_firstPts >= 0 ? m_firstPts : 0);
     if (pts < 0) pts = 0;
-    
-    vFrame.pts = pts; 
-    
+    vFrame.pts = pts;
+
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
         if (m_videoQueue.size() > 60) {
             qWarning() << "Recorder: Dropping new video frame, encoder too slow";
-            return; // Drop the NEW frame to preserve timeline continuity of existing buffer
+            return;
         }
         m_videoQueue.push(vFrame);
         m_submittedFrameCount++;
     }
-    
     m_queueCond.notify_one();
-    
-    if (m_submittedFrameCount % 30 == 0) {
-        emit durationChanged(m_duration);
-    }
+    m_duration = m_recordClock.isValid() ? m_recordClock.elapsed() : 0;
+    emitDurationIfNeeded(m_duration);
 }
 
 void Recorder::addAudioData(const QByteArray& data, int samples, qint64 timestamp) {
-    if (!m_isRecording || !m_audioCodecCtx || data.isEmpty()) {
-        return;
-    }
+    if (!m_isRecording || data.isEmpty()) return;
 
+    qint64 pts = (timestamp >= 0) ? timestamp : (m_recordClock.isValid() ? m_recordClock.elapsed() : -1);
     AudioFrame aFrame;
     aFrame.data = data;
     aFrame.samples = samples;
-    
-    // Normalize timestamp to start at 0
-    qint64 pts = (timestamp >= 0) ? timestamp : (m_recordClock.isValid() ? m_recordClock.elapsed() : -1);
-    
-    if (m_firstAudioPts < 0) {
-        m_firstAudioPts = pts;
+    aFrame.pts = pts;
+
+    if (m_starting && !m_initComplete.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(m_preRollMutex);
+        if (m_preRollAudio.size() < kMaxPreRollAudioChunks) {
+            m_preRollAudio.push(aFrame);
+        }
+        return;
     }
-    pts -= m_firstAudioPts;
+    if (!m_audioCodecCtx) return;
+
+    if (m_firstAudioPts < 0) m_firstAudioPts = pts;
+    updateFirstPts();
+    pts -= (m_firstPts >= 0 ? m_firstPts : 0);
     if (pts < 0) pts = 0;
-    
     aFrame.pts = pts;
 
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
-        if (m_audioQueue.size() > 200) { // Approx 2 seconds of audio at 10ms chunks
-             m_audioQueue.pop();
-        }
+        if (m_audioQueue.size() > 200) m_audioQueue.pop();
         m_audioQueue.push(aFrame);
     }
     m_queueCond.notify_one();
+    if (m_recordClock.isValid()) {
+        m_duration = m_recordClock.elapsed();
+        emitDurationIfNeeded(m_duration);
+    }
+}
+
+void Recorder::addRawAudio(const QByteArray& data, int samples, int sampleRate, int channels, qint64 timestamp) {
+    if (!m_isRecording || data.isEmpty() || samples <= 0 || sampleRate <= 0 || channels <= 0) return;
+
+    const int kTargetRate = 48000;
+    const int kTargetCh = 2;
+    const int bytesPerFrame = channels * sizeof(int16_t);
+    if (data.size() < static_cast<int>(samples * bytesPerFrame)) return;
+
+    if (sampleRate == kTargetRate && channels == kTargetCh) {
+        addAudioData(data, samples, timestamp);
+        return;
+    }
+
+    if (m_swrRaw == nullptr || m_rawInRate != sampleRate || m_rawChannels != channels) {
+        if (m_swrRaw) swr_free(&m_swrRaw);
+        m_swrRaw = nullptr;
+        AVChannelLayout outLayout, inLayout;
+        av_channel_layout_from_mask(&outLayout, AV_CH_LAYOUT_STEREO);
+        av_channel_layout_from_mask(&inLayout, channels == 2 ? AV_CH_LAYOUT_STEREO : AV_CH_LAYOUT_MONO);
+        int ret = swr_alloc_set_opts2(&m_swrRaw,
+                                      &outLayout, AV_SAMPLE_FMT_S16, kTargetRate,
+                                      &inLayout,  AV_SAMPLE_FMT_S16, sampleRate,
+                                      0, nullptr);
+        av_channel_layout_uninit(&outLayout);
+        av_channel_layout_uninit(&inLayout);
+        if (ret < 0 || !m_swrRaw || swr_init(m_swrRaw) < 0) {
+            if (m_swrRaw) { swr_free(&m_swrRaw); m_swrRaw = nullptr; }
+            qWarning() << "Recorder: could not init raw audio resampler" << sampleRate << "ch" << channels;
+            return;
+        }
+        m_rawInRate = sampleRate;
+        m_rawChannels = channels;
+    }
+
+    int outSamples = swr_get_out_samples(m_swrRaw, samples);
+    if (outSamples <= 0) return;
+
+    QByteArray out(outSamples * kTargetCh * sizeof(int16_t), 0);
+    const uint8_t* in[] = { reinterpret_cast<const uint8_t*>(data.constData()) };
+    uint8_t* outPtr[] = { reinterpret_cast<uint8_t*>(out.data()) };
+    int converted = swr_convert(m_swrRaw, outPtr, outSamples, in, samples);
+    if (converted <= 0) return;
+    out.resize(converted * kTargetCh * sizeof(int16_t));
+    addAudioData(out, converted, timestamp);
+}
+
+void Recorder::emitDurationIfNeeded(qint64 durationMs) {
+    if (m_lastDurationEmitMs < 0 || durationMs - m_lastDurationEmitMs >= 250) {
+        m_lastDurationEmitMs = durationMs;
+        emit durationChanged(durationMs);
+    }
+}
+
+void Recorder::updateFirstPts() {
+    qint64 v = m_firstVideoPts >= 0 ? m_firstVideoPts : (std::numeric_limits<qint64>::max)();
+    qint64 a = m_firstAudioPts >= 0 ? m_firstAudioPts : (std::numeric_limits<qint64>::max)();
+    if (v < (std::numeric_limits<qint64>::max)() || a < (std::numeric_limits<qint64>::max)())
+        m_firstPts = (v <= a) ? v : a;
+}
+
+void Recorder::flushPreRollToQueues() {
+    std::vector<VideoFrame> videoFrames;
+    std::vector<AudioFrame> audioFrames;
+    {
+        std::lock_guard<std::mutex> lock(m_preRollMutex);
+        while (!m_preRollVideo.empty()) {
+            videoFrames.push_back(std::move(m_preRollVideo.front()));
+            m_preRollVideo.pop();
+        }
+        while (!m_preRollAudio.empty()) {
+            audioFrames.push_back(std::move(m_preRollAudio.front()));
+            m_preRollAudio.pop();
+        }
+    }
+
+    // Ensure file has an audio track even if no pre-roll audio arrived (e.g. mixer not ticked yet)
+    const int kSilenceChunksFor2Sec = 200;
+    if (audioFrames.empty()) {
+        const int samplesPerChunk = 480;
+        const int bytesPerChunk = samplesPerChunk * 2 * 2;
+        for (int i = 0; i < kSilenceChunksFor2Sec; ++i) {
+            AudioFrame af;
+            af.data = QByteArray(bytesPerChunk, 0);  // each frame gets its own buffer (avoids shared COW → empty after first move)
+            af.samples = samplesPerChunk;
+            af.pts = i * 10;
+            audioFrames.push_back(std::move(af));
+        }
+        qDebug() << "Recorder: no pre-roll audio; injected 2s silence so file has audio track";
+    }
+
+    qint64 minVideoPts = std::numeric_limits<qint64>::max();
+    qint64 minAudioPts = std::numeric_limits<qint64>::max();
+    for (const auto& f : videoFrames) { if (f.pts >= 0 && f.pts < minVideoPts) minVideoPts = f.pts; }
+    for (const auto& f : audioFrames) { if (f.pts >= 0 && f.pts < minAudioPts) minAudioPts = f.pts; }
+    if (minVideoPts == std::numeric_limits<qint64>::max()) minVideoPts = -1;
+    if (minAudioPts == std::numeric_limits<qint64>::max()) minAudioPts = -1;
+    qint64 base = -1;
+    if (minVideoPts >= 0 && minAudioPts >= 0) base = (minVideoPts <= minAudioPts) ? minVideoPts : minAudioPts;
+    else if (minVideoPts >= 0) base = minVideoPts;
+    else if (minAudioPts >= 0) base = minAudioPts;
+    if (base < 0) base = 0;
+    if (m_firstPts < 0) m_firstPts = base;
+    if (m_firstVideoPts < 0 && minVideoPts >= 0) m_firstVideoPts = minVideoPts;
+    if (m_firstAudioPts < 0 && minAudioPts >= 0) m_firstAudioPts = minAudioPts;
+    updateFirstPts();
+
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    for (auto& f : videoFrames) {
+        qint64 pts = f.pts - base;
+        if (pts < 0) pts = 0;
+        f.pts = pts;
+        m_videoQueue.push(std::move(f));
+        m_submittedFrameCount++;
+    }
+    for (auto& f : audioFrames) {
+        qint64 pts = f.pts - base;
+        if (pts < 0) pts = 0;
+        f.pts = pts;
+        m_audioQueue.push(std::move(f));
+    }
+    m_queueCond.notify_all();
+    if (!videoFrames.empty() || !audioFrames.empty()) {
+        qDebug() << "Recorder: flushed pre-roll:" << videoFrames.size() << "video," << audioFrames.size() << "audio";
+    }
 }
 
 void Recorder::processEncoding() {
@@ -288,13 +493,24 @@ void Recorder::processEncoding() {
                 break;
             }
             
-            if (!m_videoQueue.empty()) {
+            // Process in PTS order for proper A/V interleaving and sync
+            if (!m_videoQueue.empty() && !m_audioQueue.empty()) {
+                qint64 vPts = m_videoQueue.front().pts;
+                qint64 aPts = m_audioQueue.front().pts;
+                if (vPts <= aPts) {
+                    vFrame = m_videoQueue.front();
+                    m_videoQueue.pop();
+                    hasVideo = true;
+                } else {
+                    aFrame = m_audioQueue.front();
+                    m_audioQueue.pop();
+                    hasAudio = true;
+                }
+            } else if (!m_videoQueue.empty()) {
                 vFrame = m_videoQueue.front();
                 m_videoQueue.pop();
                 hasVideo = true;
-            }
-            
-            if (!m_audioQueue.empty()) {
+            } else if (!m_audioQueue.empty()) {
                 aFrame = m_audioQueue.front();
                 m_audioQueue.pop();
                 hasAudio = true;
@@ -359,7 +575,7 @@ bool Recorder::initFFmpeg() {
         }
     }
     
-    // Write header
+    // Write header (faststart disabled — can corrupt file during live recording)
     ret = avformat_write_header(m_formatCtx, nullptr);
     if (ret < 0) {
         char errbuf[256];
@@ -448,13 +664,9 @@ bool Recorder::initVideoEncoder() {
     // Keyframe every 2 seconds
     m_videoCodecCtx->gop_size = m_settings.fps * 2;
     
-    // Enable B-frames for recording to improve compression efficiency
-    // (Streaming usually disables them for lowest latency, but recording prioritizes quality/size)
-    if (m_settings.fps >= 60) {
-        m_videoCodecCtx->max_b_frames = 2;
-    } else {
-        m_videoCodecCtx->max_b_frames = 3; 
-    }
+    // No B-frames for recording: eliminates encoder delay so first frame decodes immediately
+    // (fixes "freeze at start then speed" playback; compression tradeoff is minor)
+    m_videoCodecCtx->max_b_frames = 0;
     
     // ProRes requires 10-bit YUV422; others use YUV420P
     const bool isProRes = (m_settings.codec == Codec::PRORES_422) || (codec && strstr(codec->name, "prores"));
@@ -469,6 +681,9 @@ bool Recorder::initVideoEncoder() {
     }
     // Keep stream and codec timebase consistent.
     m_videoStream->time_base = m_videoCodecCtx->time_base;
+    // Explicit frame rate for correct playback (prevents "video plays fast" issues)
+    m_videoStream->avg_frame_rate = AVRational{m_settings.fps, 1};
+    m_videoStream->r_frame_rate = AVRational{m_settings.fps, 1};
     
     // Open video codec with encoder-specific options (hardware vs software)
     const bool isVT = codec && (strcmp(codec->name, "h264_videotoolbox") == 0 ||
@@ -540,14 +755,17 @@ bool Recorder::initVideoEncoder() {
                 m_videoCodecCtx->bit_rate = m_settings.videoBitrate;
                 m_videoCodecCtx->width = m_settings.width & ~1;
                 m_videoCodecCtx->height = m_settings.height & ~1;
-                m_videoCodecCtx->time_base = AVRational{1, m_settings.fps};
+                // Match main encoder: millisecond precision for VFR (avoids speedup/jitter on fallback)
+                m_videoCodecCtx->time_base = AVRational{1, 1000};
                 m_videoCodecCtx->framerate = AVRational{m_settings.fps, 1};
                 m_videoCodecCtx->gop_size = m_settings.fps * 2;
-                m_videoCodecCtx->max_b_frames = 2; // Enable B-frames in fallback too
+                m_videoCodecCtx->max_b_frames = 0;  // No B-frames: immediate decode
                 m_videoCodecCtx->pix_fmt = AV_PIX_FMT_YUV420P;
                 if (m_formatCtx->oformat->flags & AVFMT_GLOBALHEADER)
                     m_videoCodecCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
                 m_videoStream->time_base = m_videoCodecCtx->time_base;
+                m_videoStream->avg_frame_rate = AVRational{m_settings.fps, 1};
+                m_videoStream->r_frame_rate = AVRational{m_settings.fps, 1};
                 AVDictionary* opts2 = nullptr;
                 if (strcmp(fallback->name, "libx264") == 0) {
                     av_dict_set(&opts2, "preset", "medium", 0);
@@ -620,12 +838,14 @@ bool Recorder::initAudioEncoder() {
     }
     
     m_audioCodecCtx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    // Ensure deterministic audio PTS domain for AAC packet timestamping.
+    m_audioCodecCtx->time_base = AVRational{1, m_audioCodecCtx->sample_rate};
     
     if (m_formatCtx->oformat->flags & AVFMT_GLOBALHEADER) {
         m_audioCodecCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     }
     // Keep stream and codec timebase consistent.
-    m_audioStream->time_base = AVRational{1, m_audioCodecCtx->sample_rate};
+    m_audioStream->time_base = m_audioCodecCtx->time_base;
     
     // Open audio codec
     ret = avcodec_open2(m_audioCodecCtx, codec, nullptr);
@@ -643,19 +863,17 @@ bool Recorder::initAudioEncoder() {
         return false;
     }
 
-    // Resampler: capture is S16 interleaved, encoder expects FLTP
-    // If actualAudioInputRate differs (e.g. mic uses device-native 44100), resample to encoder rate
-    int inRate = (m_settings.actualAudioInputRate > 0 && m_settings.actualAudioInputRate != m_settings.audioSampleRate)
-        ? m_settings.actualAudioInputRate : m_settings.audioSampleRate;
+    // Resampler: input is S16 interleaved from AudioMixer (fixed 48kHz stereo), encoder expects FLTP
+    // Always treat incoming mix as 48kHz stereo, then convert to recorder output settings.
+    const int inRate = 48000;
     AVChannelLayout out_layout;
     AVChannelLayout in_layout;
     if (m_settings.audioChannels == 2) {
         out_layout = AV_CHANNEL_LAYOUT_STEREO;
-        in_layout  = AV_CHANNEL_LAYOUT_STEREO;
     } else {
         out_layout = AV_CHANNEL_LAYOUT_MONO;
-        in_layout  = AV_CHANNEL_LAYOUT_MONO;
     }
+    in_layout = AV_CHANNEL_LAYOUT_STEREO;
     int ret_swr = swr_alloc_set_opts2(&m_swrCtx,
                                       &out_layout, AV_SAMPLE_FMT_FLTP, m_settings.audioSampleRate,
                                       &in_layout,   AV_SAMPLE_FMT_S16,  inRate,
@@ -748,6 +966,11 @@ bool Recorder::encodeVideoFrame(const QImage& img, qint64 pts) {
         m_videoFrame->pts = AV_NOPTS_VALUE;
     }
     
+    // Force first frame as keyframe so player can decode immediately (fixes freeze at start)
+    if (m_videoFrameCount == 0) {
+        m_videoFrame->pict_type = AV_PICTURE_TYPE_I;
+    }
+    
     // 2. Send to encoder
     int ret = avcodec_send_frame(m_videoCodecCtx, m_videoFrame);
     if (ret < 0) {
@@ -784,17 +1007,36 @@ bool Recorder::encodeVideoFrame(const QImage& img, qint64 pts) {
 }
 
 bool Recorder::encodeAudioSamples(const QByteArray& data, int samples, qint64 pts) {
-    if (!m_audioCodecCtx || !m_audioStream || !m_swrCtx || !m_audioFrame || !m_audioFifo || data.isEmpty() || samples <= 0) {
+    if (!m_audioCodecCtx || !m_audioStream || !m_swrCtx || !m_audioFrame || !m_audioFifo || data.isEmpty()) {
         return true;
     }
 
-    // 1. Convert to FLTP
+    (void)pts;
+
+    // Mixer sends stereo interleaved S16; "samples" = stereo frame count (480 per 10ms block).
+    // swr_convert expects in_count = samples per channel, so 480 for stereo is correct.
+    const int bytesPerInputFrame = sizeof(int16_t) * 2;
+    int framesFromBytes = data.size() / bytesPerInputFrame;
+    if (framesFromBytes <= 0) return true;
+    if (samples <= 0 || samples > framesFromBytes) {
+        samples = framesFromBytes;
+    }
+    if (data.size() < samples * bytesPerInputFrame) {
+        return true;
+    }
+
     const uint8_t* in[] = { reinterpret_cast<const uint8_t*>(data.constData()) };
     int out_samples = swr_get_out_samples(m_swrCtx, samples);
+    if (out_samples <= 0) {
+        return true;
+    }
     
     // Use a temporary buffer for resampled data
     uint8_t** tmp_data = nullptr;
-    av_samples_alloc_array_and_samples(&tmp_data, nullptr, m_settings.audioChannels, out_samples, AV_SAMPLE_FMT_FLTP, 0);
+    if (av_samples_alloc_array_and_samples(&tmp_data, nullptr, m_settings.audioChannels, out_samples, AV_SAMPLE_FMT_FLTP, 0) < 0 || !tmp_data) {
+        qWarning() << "Recorder: failed to allocate temporary audio buffer";
+        return true;
+    }
     
     int converted = swr_convert(m_swrCtx, tmp_data, out_samples, in, samples);
     if (converted > 0) {
@@ -815,7 +1057,11 @@ bool Recorder::encodeAudioSamples(const QByteArray& data, int samples, qint64 pt
         av_audio_fifo_read(m_audioFifo, (void**)m_audioFrame->data, frame_size);
         
         // Audio frame PTS is in codec timebase; for AAC this is sample-based.
-        m_audioFrame->pts = m_audioSampleCount;
+        m_audioFrame->pts = av_rescale_q(
+            m_audioSampleCount,
+            AVRational{1, m_audioCodecCtx->sample_rate},
+            m_audioCodecCtx->time_base
+        );
         m_audioSampleCount += frame_size;
 
         int ret = avcodec_send_frame(m_audioCodecCtx, m_audioFrame);
@@ -827,12 +1073,32 @@ bool Recorder::encodeAudioSamples(const QByteArray& data, int samples, qint64 pt
         }
 
         AVPacket* pkt = av_packet_alloc();
-        while (avcodec_receive_packet(m_audioCodecCtx, pkt) >= 0) {
+        if (!pkt) {
+            break;
+        }
+        while (true) {
+            ret = avcodec_receive_packet(m_audioCodecCtx, pkt);
+            if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+                break;
+            }
+            if (ret < 0) {
+                qWarning() << "Recorder: error receiving audio packet:" << ret;
+                break;
+            }
             av_packet_rescale_ts(pkt, m_audioCodecCtx->time_base, m_audioStream->time_base);
             pkt->stream_index = m_audioStream->index;
             {
                 std::lock_guard<std::mutex> writeLock(m_writeMutex);
-                av_interleaved_write_frame(m_formatCtx, pkt);
+                const int writeRet = av_interleaved_write_frame(m_formatCtx, pkt);
+                if (writeRet < 0) {
+                    qWarning() << "Recorder: error writing audio packet:" << writeRet;
+                } else {
+                    static bool firstAudioLogged = false;
+                    if (!firstAudioLogged) {
+                        firstAudioLogged = true;
+                        qDebug() << "Recorder: first audio packet written (mic/mixer -> file OK)";
+                    }
+                }
             }
             av_packet_unref(pkt);
         }
@@ -857,6 +1123,11 @@ void Recorder::cleanup() {
     if (m_swrCtx) {
         swr_free(&m_swrCtx);
         m_swrCtx = nullptr;
+    }
+    if (m_swrRaw) {
+        swr_free(&m_swrRaw);
+        m_swrRaw = nullptr;
+        m_rawInRate = m_rawChannels = 0;
     }
     
     if (m_videoFrame) {
@@ -883,6 +1154,7 @@ void Recorder::cleanup() {
         avformat_free_context(m_formatCtx);
         m_formatCtx = nullptr;
     }
+    m_initComplete.store(false, std::memory_order_release);
 }
 
 } // namespace Core

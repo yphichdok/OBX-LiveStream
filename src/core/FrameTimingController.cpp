@@ -32,7 +32,8 @@ bool FrameTimingController::shouldOutputVideoFrame(qint64 audioPtsMs) {
     QMutexLocker lock(&m_mutex);
 
     qint64 pts = audioPtsMs;
-    if (pts < 0) {
+    // Use wall clock when: no audio, or audio clock stuck at 0 (no sources/muted)
+    if (pts < 0 || (pts == 0 && m_framesOutput.load() > 0)) {
         pts = s_fallbackClock.elapsed();
     }
     m_lastAudioPtsMs = pts;

@@ -625,12 +625,15 @@ QGroupBox* SourcePropertiesDialog::createFiltersGroup() {
     QFormLayout* beautyLayout = new QFormLayout();
     m_skinSmoothSlider = new QSlider(Qt::Horizontal);
     m_skinSmoothSlider->setRange(0, 100);
+    m_skinSmoothSlider->setMinimumWidth(220);
     m_skinSmoothValLabel = new QLabel("0");
     m_skinSmoothValLabel->setMinimumWidth(30);
-    QHBoxLayout* skinLayout = new QHBoxLayout();
+    QWidget* skinRow = new QWidget();
+    QHBoxLayout* skinLayout = new QHBoxLayout(skinRow);
+    skinLayout->setContentsMargins(0, 0, 0, 0);
     skinLayout->addWidget(m_skinSmoothSlider);
     skinLayout->addWidget(m_skinSmoothValLabel);
-    beautyLayout->addRow("Skin Smoothing:", skinLayout);
+    beautyLayout->addRow("Skin Smoothing:", skinRow);
     beautyGroup->setLayout(beautyLayout);
     mainLayout->addWidget(beautyGroup);
 
@@ -638,37 +641,43 @@ QGroupBox* SourcePropertiesDialog::createFiltersGroup() {
     QGroupBox* colorGroup = new QGroupBox("Color Grading");
     QFormLayout* colorLayout = new QFormLayout();
     
-    auto createSliderRow = [this, colorLayout](const QString& label, QSlider** slider, QLabel** valLabel, int min, int max) {
+    auto createSliderRow = [this](QFormLayout* targetLayout, const QString& label, QSlider** slider, QLabel** valLabel, int min, int max) {
         *slider = new QSlider(Qt::Horizontal);
         (*slider)->setRange(min, max);
+        (*slider)->setMinimumWidth(220);
         *valLabel = new QLabel("0");
         (*valLabel)->setMinimumWidth(30);
-        QHBoxLayout* hl = new QHBoxLayout();
+        QWidget* rowWidget = new QWidget();
+        QHBoxLayout* hl = new QHBoxLayout(rowWidget);
+        hl->setContentsMargins(0, 0, 0, 0);
         hl->addWidget(*slider);
         hl->addWidget(*valLabel);
-        colorLayout->addRow(label, hl);
+        targetLayout->addRow(label, rowWidget);
         connect(*slider, &QSlider::valueChanged, this, &SourcePropertiesDialog::onFilterSliderChanged);
     };
 
-    createSliderRow("Brightness:", &m_brightnessSlider, &m_brightnessValLabel, -100, 100);
-    createSliderRow("Contrast:", &m_contrastSlider, &m_contrastValLabel, -100, 100);
-    createSliderRow("Saturation:", &m_saturationSlider, &m_saturationValLabel, -100, 100);
+    createSliderRow(colorLayout, "Brightness:", &m_brightnessSlider, &m_brightnessValLabel, -100, 100);
+    createSliderRow(colorLayout, "Contrast:", &m_contrastSlider, &m_contrastValLabel, -100, 100);
+    createSliderRow(colorLayout, "Saturation:", &m_saturationSlider, &m_saturationValLabel, -100, 100);
     colorGroup->setLayout(colorLayout);
     mainLayout->addWidget(colorGroup);
 
     // Lighting
     QGroupBox* lightGroup = new QGroupBox("Lighting");
     QFormLayout* lightLayout = new QFormLayout();
-    createSliderRow("Exposure:", &m_exposureSlider, &m_exposureValLabel, -100, 100);
+    createSliderRow(lightLayout, "Exposure:", &m_exposureSlider, &m_exposureValLabel, -100, 100);
     
     m_gammaSlider = new QSlider(Qt::Horizontal);
     m_gammaSlider->setRange(50, 150);
+    m_gammaSlider->setMinimumWidth(220);
     m_gammaValLabel = new QLabel("100");
     m_gammaValLabel->setMinimumWidth(30);
-    QHBoxLayout* gammaLayout = new QHBoxLayout();
+    QWidget* gammaRow = new QWidget();
+    QHBoxLayout* gammaLayout = new QHBoxLayout(gammaRow);
+    gammaLayout->setContentsMargins(0, 0, 0, 0);
     gammaLayout->addWidget(m_gammaSlider);
     gammaLayout->addWidget(m_gammaValLabel);
-    lightLayout->addRow("Gamma:", gammaLayout);
+    lightLayout->addRow("Gamma:", gammaRow);
     lightGroup->setLayout(lightLayout);
     mainLayout->addWidget(lightGroup);
 
@@ -680,23 +689,29 @@ QGroupBox* SourcePropertiesDialog::createFiltersGroup() {
     QFormLayout* qualityLayout = new QFormLayout();
     m_qualityStrengthSlider = new QSlider(Qt::Horizontal);
     m_qualityStrengthSlider->setRange(0, 100);
+    m_qualityStrengthSlider->setMinimumWidth(220);
     m_qualityStrengthSlider->setToolTip("Sharpening and denoising for a crisp 4K look.");
     m_qualityStrengthValLabel = new QLabel("0");
     m_qualityStrengthValLabel->setMinimumWidth(30);
-    QHBoxLayout* qualityStrengthLayout = new QHBoxLayout();
+    QWidget* qualityStrengthRow = new QWidget();
+    QHBoxLayout* qualityStrengthLayout = new QHBoxLayout(qualityStrengthRow);
+    qualityStrengthLayout->setContentsMargins(0, 0, 0, 0);
     qualityStrengthLayout->addWidget(m_qualityStrengthSlider);
     qualityStrengthLayout->addWidget(m_qualityStrengthValLabel);
-    qualityLayout->addRow("Strength (sharpness + denoise):", qualityStrengthLayout);
+    qualityLayout->addRow("Strength (sharpness + denoise):", qualityStrengthRow);
 
     m_qualityLowLightSlider = new QSlider(Qt::Horizontal);
     m_qualityLowLightSlider->setRange(0, 100);
+    m_qualityLowLightSlider->setMinimumWidth(220);
     m_qualityLowLightSlider->setToolTip("Extra denoise and brightness lift for low-light video.");
     m_qualityLowLightValLabel = new QLabel("0");
     m_qualityLowLightValLabel->setMinimumWidth(30);
-    QHBoxLayout* qualityLowLightLayout = new QHBoxLayout();
+    QWidget* qualityLowLightRow = new QWidget();
+    QHBoxLayout* qualityLowLightLayout = new QHBoxLayout(qualityLowLightRow);
+    qualityLowLightLayout->setContentsMargins(0, 0, 0, 0);
     qualityLowLightLayout->addWidget(m_qualityLowLightSlider);
     qualityLowLightLayout->addWidget(m_qualityLowLightValLabel);
-    qualityLayout->addRow("Low light boost:", qualityLowLightLayout);
+    qualityLayout->addRow("Low light boost:", qualityLowLightRow);
 
     qualityGroup->setLayout(qualityLayout);
     mainLayout->addWidget(qualityGroup);

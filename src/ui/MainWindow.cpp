@@ -1020,11 +1020,14 @@ void MainWindow::connectSignals() {
     connect(m_studioModeWidget, &StudioModeWidget::transitionRequested,
             this, &MainWindow::onTransitionRequested);
     
-    // Step 5: AudioMixer — fixed 48kHz, resampling, low-latency mix, audio master clock
+    // Step 5: Audio — mic to mixer (for UI/streaming) and direct mic to recorder (bypass mixer for recording)
     connect(m_micCapture.get(), &Core::AudioCapture::audioReady, this, [this](const QByteArray& data, int count) {
+        const int ch = (m_micCapture && m_micCapture->channels() > 0) ? m_micCapture->channels() : 2;
         if (m_audioMixer) {
-            const int ch = (m_micCapture && m_micCapture->channels() > 0) ? m_micCapture->channels() : 2;
             m_audioMixer->pushAudio("mic", data, count, m_micCapture->sampleRate(), ch);
+        }
+        if (m_isRecording && m_recorder && count > 0) {
+            m_recorder->addRawAudio(data, count, m_micCapture->sampleRate(), ch, -1);
         }
     });
     connect(m_desktopCapture.get(), &Core::AudioCapture::audioReady, this, [this](const QByteArray& data, int count) {
@@ -1034,14 +1037,32 @@ void MainWindow::connectSignals() {
         }
     });
     connect(m_audioMixer.get(), &Core::AudioMixer::mixedAudioReady, this, [this](const QByteArray& data, int samples, qint64 ptsMs) {
-        if (!m_isRecording && !m_isStreaming) return;
-        if (m_isRecording && m_recorder) m_recorder->addAudioData(data, samples, ptsMs);
-        if (m_isStreaming && m_streamer) m_streamer->addAudioData(data, samples, ptsMs);
+        if (!m_isStreaming) return;
+        if (m_streamer) m_streamer->addAudioData(data, samples, ptsMs);
+    });
+
+    // Step 5: Route per-source audio (ScreenCaptureKit app/window audio) to mixer
+    connect(m_captureManager.get(), &Core::CaptureManager::audioUpdated, this, [this](const QString& captureId, const QByteArray& data, int samples) {
+        if (m_audioMixer && !data.isEmpty()) {
+            // SCK audio from ScreenCapture_mac.mm is currently fixed at 48kHz stereo in config
+            m_audioMixer->pushAudio(captureId, data, samples, 48000, 2);
+        }
+    });
+
+    connect(m_captureManager.get(), &Core::CaptureManager::captureStopped, this, [this](const QString& captureId) {
+        if (m_audioMixer) {
+            m_audioMixer->removeSource(captureId);
+        }
     });
 
     // Recorder signals
     connect(m_recorder.get(), &Core::Recorder::durationChanged,
             this, &MainWindow::updateDuration);
+    connect(m_recorder.get(), &Core::Recorder::started, this, [this]() {
+        if (m_isRecording && m_lastRecordingPath.size() > 0) {
+            m_statusLabel->setText("REC ● Recording to: " + QFileInfo(m_lastRecordingPath).fileName());
+        }
+    });
     connect(m_recorder.get(), &Core::Recorder::error,
             this, &MainWindow::onRecorderError);
 
@@ -1086,6 +1107,10 @@ void MainWindow::onStartStopRecording() {
     if (!m_isRecording) {
         // Start recording
         auto settings = m_settingsDialog->getRecorderSettings();
+        // Recorder audio input comes from AudioMixer, which is fixed 48kHz stereo.
+        // Force recorder settings to match mixer output to avoid silent/invalid audio tracks.
+        settings.audioSampleRate = Core::AudioMixer::kOutputRate;
+        settings.audioChannels = Core::AudioMixer::kOutputChannels;
         QSize out = m_previewCompositor->outputSize();
         if (out.isEmpty() || out.width() <= 0 || out.height() <= 0) {
             out = QSize(1920, 1080);
@@ -1120,26 +1145,23 @@ void MainWindow::onStartStopRecording() {
             return;
         }
         settings.actualAudioInputRate = m_micCapture->sampleRate();
-        if (m_audioMixer && !m_audioMixer->isRunning()) m_audioMixer->start();  // Step 5: avoid reset if already streaming
+        if (m_audioMixer && !m_audioMixer->isRunning()) m_audioMixer->start();
 
-        if (m_recorder->start(settings)) {
-            int targetFps = settings.fps;
-            if (m_isStreaming) {
-                auto streamSettings = m_settingsDialog->getStreamerSettings();
-                targetFps = qMax(targetFps, streamSettings.fps);
-            }
-            if (m_frameTiming) {
-                m_frameTiming->setTargetFps(targetFps);
-                m_frameTiming->reset();
-            }
-            m_isRecording = true;
-            m_recordButton->setText("Stop Recording");
-            m_recordButton->setChecked(true);
-            m_statusLabel->setText("REC ● Recording to: " + QFileInfo(settings.outputPath).fileName());
-        } else {
-            m_recordButton->setChecked(false);
-            m_statusLabel->setText("Failed to start recording");
+        int targetFps = settings.fps;
+        if (m_isStreaming) {
+            auto streamSettings = m_settingsDialog->getStreamerSettings();
+            targetFps = qMax(targetFps, streamSettings.fps);
         }
+        if (m_frameTiming) {
+            m_frameTiming->setTargetFps(targetFps);
+            m_frameTiming->reset();
+        }
+        m_isRecording = true;
+        m_lastRecordingPath = settings.outputPath;
+        m_recordButton->setText("Stop Recording");
+        m_recordButton->setChecked(true);
+        m_statusLabel->setText("Starting recording...");
+        m_recorder->startAsync(settings);
     } else {
         m_recorder->stop();
         m_isRecording = false;

@@ -6,6 +6,8 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QTimer>
+#include <atomic>
+#include <limits>
 #include <mutex>
 #include <vector>
 #include <cstring>
@@ -34,16 +36,16 @@ QList<AudioCapture::DeviceInfo> AudioCapture::getAvailableDevices() {
     }
     
     int deviceCount = dataSize / sizeof(AudioDeviceID);
-    AudioDeviceID* deviceIds = (AudioDeviceID*)malloc(dataSize);
-    status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &propertyAddress, 0, NULL, &dataSize, deviceIds);
+    // Use vector for automatic memory management
+    std::vector<AudioDeviceID> deviceIds(deviceCount);
+    
+    status = AudioObjectGetPropertyData(kAudioObjectSystemObject, &propertyAddress, 0, NULL, &dataSize, deviceIds.data());
     if (status != noErr) {
         qWarning() << "Failed to get audio device list";
-        free(deviceIds);
         return devices;
     }
     
-    for (int i = 0; i < deviceCount; ++i) {
-        AudioDeviceID deviceId = deviceIds[i];
+    for (AudioDeviceID deviceId : deviceIds) {
         
         // Check if device has input streams
         propertyAddress.mSelector = kAudioDevicePropertyStreams;
@@ -98,7 +100,6 @@ QList<AudioCapture::DeviceInfo> AudioCapture::getAvailableDevices() {
         devices.append(info);
     }
     
-    free(deviceIds);
     return devices;
 }
 
@@ -121,6 +122,8 @@ public:
         stop();
     }
 
+    std::atomic<bool> m_firstCallbackLogged{false};
+
     OSStatus renderInput(AudioUnitRenderActionFlags* ioActionFlags,
                          const AudioTimeStamp* inTimeStamp,
                          UInt32 inBusNumber,
@@ -128,27 +131,43 @@ public:
         if (!m_audioUnit || !m_renderBufferList) return noErr;
         OSStatus err = AudioUnitRender(m_audioUnit, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, m_renderBufferList);
         if (err != noErr) return err;
-        UInt32 bytesPerFrame = m_channels * 2; // 16-bit
-        UInt32 bytes = inNumberFrames * bytesPerFrame;
-        char* src = (char*)m_renderBufferList->mBuffers[0].mData;
+        if (!m_firstCallbackLogged.exchange(true)) {
+            qDebug() << "AudioCapture: first CoreAudio callback — mic is delivering," << inNumberFrames << "frames," << m_sampleRate << "Hz," << m_channels << "ch";
+        }
+        const char* src = (char*)m_renderBufferList->mBuffers[0].mData;
         if (!src) return noErr;
-        std::lock_guard<std::mutex> lock(m_ringMutex);
-        if (m_ringUsed + bytes > kRingCapacity) {
-             static QElapsedTimer rateLimiter;
-             if (!rateLimiter.isValid() || rateLimiter.elapsed() > 5000) {
-                 qWarning() << "AudioCapture: Ring buffer overflow, dropping new samples to catch up";
-                 rateLimiter.start();
-             }
-             // Dropping new samples is better than corrupting old ones (which are about to be read)
-             // Ideally we should verify if reading is stalled.
-             return noErr; 
+        
+        const UInt32 bytesToCopy = inNumberFrames * m_channels * sizeof(int16_t);
+        
+        // TRY locking. If main thread holds lock, we skip writing to avoid audio glitches.
+        std::unique_lock<std::mutex> lock(m_ringMutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            // Drop samples rather than block the real-time thread
+            return noErr;
         }
-
-        for (UInt32 i = 0; i < bytes; ++i) {
-            m_ringBuffer[m_ringWrite] = src[i];
-            m_ringWrite = (m_ringWrite + 1) % kRingCapacity;
+        
+        if (m_ringUsed + bytesToCopy > kRingCapacity) {
+            // Buffer overflow: drop new data to keep latency low
+            return noErr;
         }
-        m_ringUsed += bytes;
+        
+        // Optimization: Block copy (memcpy) instead of byte-by-byte loop
+        size_t writableSpaceAtEnd = kRingCapacity - m_ringWrite;
+        
+        if (bytesToCopy <= writableSpaceAtEnd) {
+            // One copy
+            std::memcpy(&m_ringBuffer[m_ringWrite], src, bytesToCopy);
+            m_ringWrite += bytesToCopy;
+        } else {
+            // Wrap around: Two copies
+            std::memcpy(&m_ringBuffer[m_ringWrite], src, writableSpaceAtEnd);
+            std::memcpy(&m_ringBuffer[0], src + writableSpaceAtEnd, bytesToCopy - writableSpaceAtEnd);
+            m_ringWrite = bytesToCopy - writableSpaceAtEnd;
+        }
+        
+        if (m_ringWrite == kRingCapacity) m_ringWrite = 0; // Handle exact edge case
+        m_ringUsed += bytesToCopy;
+        
         return noErr;
     }
 
@@ -208,13 +227,19 @@ public:
         err = AudioUnitGetProperty(m_audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &deviceFormat, &size);
         if (err != noErr) { cleanupUnit(); return false; }
 
-        // TN2091: "device sample rate must match desired" - use device's native format
-        Float64 effectiveRate = (deviceFormat.mSampleRate > 0) ? deviceFormat.mSampleRate : static_cast<Float64>(sampleRate);
+        // Apple standard for video: prefer 48 kHz stereo. Use device native if 48k not available.
+        Float64 deviceRate = (deviceFormat.mSampleRate > 0) ? deviceFormat.mSampleRate : 48000.0;
         UInt32 effectiveCh = (deviceFormat.mChannelsPerFrame > 0 && deviceFormat.mChannelsPerFrame <= 8)
-            ? deviceFormat.mChannelsPerFrame : static_cast<UInt32>(channels);
+            ? deviceFormat.mChannelsPerFrame : 2u;
+        if (effectiveCh > 2) effectiveCh = 2;
+        Float64 effectiveRate = deviceRate;
+        if (deviceRate == 48000.0 || deviceRate == 44100.0) {
+            effectiveRate = 48000.0;  // OBS/Apple standard for video
+        }
         m_sampleRate = static_cast<int>(effectiveRate);
         m_channels = static_cast<int>(effectiveCh);
 
+        // Linear PCM 16-bit signed interleaved (Apple Core Audio best practice)
         AudioStreamBasicDescription clientFormat = {};
         clientFormat.mSampleRate = effectiveRate;
         clientFormat.mFormatID = kAudioFormatLinearPCM;
@@ -226,6 +251,12 @@ public:
         clientFormat.mBitsPerChannel = 16;
 
         err = AudioUnitSetProperty(m_audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &clientFormat, sizeof(clientFormat));
+        if (err != noErr) {
+            // Fallback: use device native rate (HAL will convert)
+            clientFormat.mSampleRate = deviceRate;
+            m_sampleRate = static_cast<int>(deviceRate);
+            err = AudioUnitSetProperty(m_audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &clientFormat, sizeof(clientFormat));
+        }
         if (err != noErr) { cleanupUnit(); return false; }
 
         AURenderCallbackStruct cb = {};
@@ -270,17 +301,17 @@ public:
     }
 
     void cleanupUnit() {
+        if (m_audioUnit) {
+            AudioOutputUnitStop(m_audioUnit); // Ensure stop is called before dispose
+            AudioComponentInstanceDispose(m_audioUnit);
+            m_audioUnit = nullptr;
+        }
         if (m_renderBufferList) {
             if (m_renderBufferList->mBuffers[0].mData) {
                 free(m_renderBufferList->mBuffers[0].mData);
-                m_renderBufferList->mBuffers[0].mData = nullptr;
             }
             free(m_renderBufferList);
             m_renderBufferList = nullptr;
-        }
-        if (m_audioUnit) {
-            AudioComponentInstanceDispose(m_audioUnit);
-            m_audioUnit = nullptr;
         }
     }
 
@@ -289,12 +320,12 @@ public:
         if (outChannels) *outChannels = m_channels;
     }
 
-    QByteArray captureAllSamples(int channels) {
+    QByteArray captureAllSamples() {
         std::lock_guard<std::mutex> lock(m_ringMutex);
         if (m_ringUsed == 0) return QByteArray();
 
-        // Align to frame boundary
-        int bytesPerFrame = channels * 2;
+        // Align to frame boundary using internal m_channels
+        int bytesPerFrame = m_channels * sizeof(int16_t);
         int framesAvailable = m_ringUsed / bytesPerFrame;
         int bytesToRead = framesAvailable * bytesPerFrame;
 
@@ -302,10 +333,19 @@ public:
 
         QByteArray out(bytesToRead, 0);
         char* dst = out.data();
-        for (int i = 0; i < bytesToRead; ++i) {
-            dst[i] = m_ringBuffer[m_ringRead];
-            m_ringRead = (m_ringRead + 1) % kRingCapacity;
+        
+        // Use memcpy for efficiency
+        size_t readableSpaceAtEnd = kRingCapacity - m_ringRead;
+        if (bytesToRead <= readableSpaceAtEnd) {
+            std::memcpy(dst, &m_ringBuffer[m_ringRead], bytesToRead);
+            m_ringRead += bytesToRead;
+        } else {
+            std::memcpy(dst, &m_ringBuffer[m_ringRead], readableSpaceAtEnd);
+            std::memcpy(dst + readableSpaceAtEnd, &m_ringBuffer[0], bytesToRead - readableSpaceAtEnd);
+            m_ringRead = bytesToRead - readableSpaceAtEnd;
         }
+        
+        if (m_ringRead == kRingCapacity) m_ringRead = 0;
         m_ringUsed -= bytesToRead;
         return out;
     }
@@ -374,6 +414,11 @@ bool AudioCapture::start(const QString& deviceId, int sampleRate, int channels) 
         return false;
     }
 
+    // Use a high-precision timer to track expected audio duration
+    // This allows us to detect hardware underflow/drift and inject silence to keep A/V sync.
+    m_captureStart.start();
+    m_totalSamplesGenerated = 0;
+    
     if (m_captureTimer) {
         m_captureTimer->stop();
         m_captureTimer->deleteLater();
@@ -381,32 +426,68 @@ bool AudioCapture::start(const QString& deviceId, int sampleRate, int channels) 
     m_captureTimer = new QTimer(this);
     // Poll fast enough to drain buffer (10ms is good), 
     // but process ALL available samples to stay in sync with hardware clock.
-    connect(m_captureTimer, &QTimer::timeout, this, [this]() {
+    QObject::connect(m_captureTimer, &QTimer::timeout, this, [this]() {
         if (!m_isCapturing) return;
 
-        // Drain the ring buffer completely
-        QByteArray data = m_impl->captureAllSamples(m_channels);
-        if (data.isEmpty()) return;
-
+        // 1. Drain the hardware ring buffer completely
+        QByteArray data = m_impl->captureAllSamples();
+        
         int bytesPerSample = 2 * m_channels; // 16-bit stereo/mono
-        int sampleCount = data.size() / bytesPerSample;
+        int capturedSamples = data.size() / bytesPerSample;
+        
+        // 2. Calculate expected samples based on wall clock
+        qint64 elapsedMs = m_captureStart.elapsed();
+        qint64 expectedSamples = (elapsedMs * m_sampleRate) / 1000;
+        
+        // 3. Detect drift/underflow (if we have less than expected)
+        qint64 currentTotal = m_totalSamplesGenerated + capturedSamples;
+        qint64 deficit = expectedSamples - currentTotal;
+        
+        // Allow small jitter (e.g. 20ms buffer), but fill effectively if starvation occurs.
+        // If deficit > 50ms (approx 2400 samples at 48k), it means hardware is lagging or silent.
+        // We inject silence to catch up.
+        if (deficit > (m_sampleRate * 50 / 1000)) {
+            // Cap in qint64 to avoid casting deficit > INT_MAX to int (UB after ~12h run)
+            const qint64 maxChunk = static_cast<qint64>(m_sampleRate) * 100 / 1000; // Max 100ms at a time
+            qint64 toInject = std::min(deficit, maxChunk);
+            int silenceSamples = (toInject > static_cast<qint64>(std::numeric_limits<int>::max()))
+                ? std::numeric_limits<int>::max()
+                : static_cast<int>(toInject);
+            int silenceBytes = silenceSamples * bytesPerSample;
+            
+            // Append silence to data
+            QByteArray silence(silenceBytes, 0);
+            data.append(silence);
+            
+            // Treat silence as part of the stream
+            capturedSamples += silenceSamples;
+            
+            // qDebug() << "AudioCapture: Injected" << silenceSamples << "samples of silence to fix drift";
+        }
+        
+        // Update total tracker
+        m_totalSamplesGenerated += capturedSamples;
+
+        // 4. Process the combined data (captured + silence)
+        if (data.isEmpty()) return;
 
         int16_t* samples = reinterpret_cast<int16_t*>(data.data());
         
-        processFilters(samples, sampleCount);
+        processFilters(samples, capturedSamples);
         
         float peak = 0.0f;
-        int totalSamples = sampleCount * m_channels;
+        int totalSamples = capturedSamples * m_channels;
         float volMultiplier = m_muted ? 0.0f : (m_volume / 100.0f);
         
         for (int i = 0; i < totalSamples; ++i) {
-            float val = std::abs(samples[i]) / 32768.0f;
+            // Safe absolute value: avoid UB on -32768
+            float val = (samples[i] == -32768) ? 1.0f : (std::abs(samples[i]) / 32768.0f);
             if (val > peak) peak = val;
             samples[i] = static_cast<int16_t>(samples[i] * volMultiplier);
         }
         
         emit levelReady(peak);
-        emit audioReady(data, sampleCount);
+        emit audioReady(data, capturedSamples);
     });
     m_captureTimer->start(chunkMs);
     
@@ -440,7 +521,8 @@ void AudioCapture::pushAudioData(const QByteArray& data, int sampleCount) {
     float volMultiplier = m_muted ? 0.0f : (m_volume / 100.0f);
     
     for (int i = 0; i < totalSamples; ++i) {
-        float val = std::abs(samples[i]) / 32768.0f;
+        // Safe absolute value: avoid UB on -32768 (std::abs(INT16_MIN) overflow)
+        float val = (samples[i] == -32768) ? 1.0f : (std::abs(samples[i]) / 32768.0f);
         if (val > peak) peak = val;
         samples[i] = static_cast<int16_t>(samples[i] * volMultiplier);
     }

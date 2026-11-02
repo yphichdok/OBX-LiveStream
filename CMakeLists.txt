@@ -47,7 +47,7 @@ if(NOT AVCODEC_INCLUDE_DIR OR NOT AVCODEC_LIBRARY OR NOT AVFORMAT_LIBRARY OR NOT
     message(FATAL_ERROR "FFmpeg not found. Install: brew install ffmpeg (macOS)")
 endif()
 
-# Platform-specific frameworks
+# Platform-specific frameworks (macOS: audio = CoreAudio + AudioToolbox + Foundation/CoreFoundation)
 if(PLATFORM_MACOS)
     find_library(COREMEDIA_FRAMEWORK CoreMedia)
     find_library(AVFOUNDATION_FRAMEWORK AVFoundation)
@@ -56,6 +56,8 @@ if(PLATFORM_MACOS)
     find_library(COREGRAPHICS_FRAMEWORK CoreGraphics)
     find_library(COREAUDIO_FRAMEWORK CoreAudio)
     find_library(AUDIOTOOLBOX_FRAMEWORK AudioToolbox)
+    find_library(FOUNDATION_FRAMEWORK Foundation)
+    find_library(COREFOUNDATION_FRAMEWORK CoreFoundation)
     find_library(SCREENCAPTUREKIT_FRAMEWORK ScreenCaptureKit)
     find_library(IOSURFACE_FRAMEWORK IOSurface)
     find_library(METAL_FRAMEWORK Metal)
@@ -69,6 +71,8 @@ if(PLATFORM_MACOS)
         ${COREGRAPHICS_FRAMEWORK}
         ${COREAUDIO_FRAMEWORK}
         ${AUDIOTOOLBOX_FRAMEWORK}
+        ${FOUNDATION_FRAMEWORK}
+        ${COREFOUNDATION_FRAMEWORK}
         ${SCREENCAPTUREKIT_FRAMEWORK}
         ${IOSURFACE_FRAMEWORK}
         ${METAL_FRAMEWORK}
@@ -85,7 +89,6 @@ set(CORE_SOURCES
     src/core/VideoFrameProcessor.cpp
     src/core/MediaCapture.cpp
     src/core/RenderPipeline.cpp
-    src/core/Scene.cpp
     src/core/Scene.cpp
     src/core/Recorder.cpp
     src/core/Streamer.cpp

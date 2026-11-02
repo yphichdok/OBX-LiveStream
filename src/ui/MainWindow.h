@@ -114,7 +114,7 @@ private:
     // State
     bool m_isRecording = false;
     bool m_isStreaming = false;
-
+    QString m_lastRecordingPath;  // for status when started() fires after startAsync
 
     // Transition animation (preview → program)
     static const int kTransitionDurationMs = 400;

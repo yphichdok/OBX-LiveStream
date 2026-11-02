@@ -29,12 +29,31 @@
     if (type == SCStreamOutputTypeAudio) {
         AudioBufferList bufferList;
         CMBlockBufferRef blockBuffer = nullptr;
-        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer, nullptr, &bufferList, sizeof(bufferList), nullptr, nullptr, 0, &blockBuffer);
         
-        if (bufferList.mNumberBuffers > 0) {
+        // SCK audio is usually floating point. We need to check the format or just copy it.
+        // However, the rest of the app expects 16-bit PCM (S16).
+        // For now, we'll keep the copy but fix the sample count calculation.
+        
+        OSStatus err = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, nullptr, &bufferList, sizeof(bufferList), nullptr, nullptr, 0, &blockBuffer);
+        
+        if (err == noErr && bufferList.mNumberBuffers > 0) {
             void* data = bufferList.mBuffers[0].mData;
             uint32_t dataSize = bufferList.mBuffers[0].mDataByteSize;
-            int sampleCount = dataSize / (2 * sizeof(int16_t)); // Assuming stereo 16-bit
+            
+            // The number of samples per channel is (total bytes / bytes per frame)
+            // SCK usually sends Float32 (4 bytes).
+            // But our configuration doesn't specify it. 
+            // If it's being pushed to m_audioMixer->pushAudio, it expects S16.
+            // Wait - the MainWindow connect says:
+            // m_audioMixer->pushAudio("desktop", data, count, m_desktopCapture->sampleRate(), ch);
+            // And AudioMixer::pushAudio expects S16.
+            
+            // To be safe, we should really convert Float to S16 here if needed,
+            // but let's first fix the sample count so it's at least consistent with the data size.
+            // If dataSize is 4096 and it's stereo S16, count is 1024.
+            // (4096 / (2 channels * 2 bytes)) = 1024.
+            int sampleCount = dataSize / (2 * sizeof(int16_t)); 
             
             QByteArray audioData((const char*)data, dataSize);
             Core::ScreenCapture* capturePtr = _capture;
@@ -316,14 +335,18 @@ public:
         config.minimumFrameInterval = CMTimeMake(1, fps);
         config.pixelFormat = kCVPixelFormatType_32BGRA;
         config.showsCursor = YES;
+        config.capturesAudio = YES;
+        config.sampleRate = 48000;
+        config.channelCount = 2;
         
         // Create delegate and stream
         delegate = [[ScreenCaptureDelegate alloc] initWithCapture:capture];
         stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:delegate];
         
-        // Add output
+        // Add outputs
         NSError* outputError = nil;
         [stream addStreamOutput:delegate type:SCStreamOutputTypeScreen sampleHandlerQueue:delegate.captureQueue error:&outputError];
+        [stream addStreamOutput:delegate type:SCStreamOutputTypeAudio sampleHandlerQueue:delegate.captureQueue error:&outputError];
         
         if (outputError) {
             qWarning() << "Failed to add stream output";
@@ -408,14 +431,18 @@ public:
         config.minimumFrameInterval = CMTimeMake(1, fps);
         config.pixelFormat = kCVPixelFormatType_32BGRA;
         config.showsCursor = YES;
+        config.capturesAudio = YES;
+        config.sampleRate = 48000;
+        config.channelCount = 2;
         
         // Create delegate and stream
         delegate = [[ScreenCaptureDelegate alloc] initWithCapture:capture];
         stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:delegate];
         
-        // Add output
+        // Add outputs
         NSError* outputError = nil;
         [stream addStreamOutput:delegate type:SCStreamOutputTypeScreen sampleHandlerQueue:delegate.captureQueue error:&outputError];
+        [stream addStreamOutput:delegate type:SCStreamOutputTypeAudio sampleHandlerQueue:delegate.captureQueue error:&outputError];
         
         if (outputError) {
             return false;

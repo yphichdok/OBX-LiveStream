@@ -21,6 +21,13 @@ fi
 
 if ! command -v ffmpeg &> /dev/null; then
     echo "Warning: FFmpeg not found. Install with: brew install ffmpeg"
+else
+    # Audio in recordings needs libswresample and AAC encoder
+    if ffmpeg -encoders 2>/dev/null | grep -q "aac"; then
+        echo "FFmpeg: found (with AAC encoder for audio recording)"
+    else
+        echo "Warning: FFmpeg may lack AAC encoder. Audio in recordings might fail. Use: brew install ffmpeg"
+    fi
 fi
 
 # Detect Qt6 path
